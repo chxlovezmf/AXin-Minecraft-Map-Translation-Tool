@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Apply translations from a translation JSON file back into Minecraft map files.
+
+Usage:
+    python apply_translation.py <map_path> <translation.json> [--backup] [--dry-run]
+
+This module reads the translation JSON, maps entries to .mca chunk data,
+reconstructs text components, and writes back the modified chunks.
+"""
+
+import json
+import os
+import sys
+import shutil
+import zlib
+import gzip
+import tempfile
+from io import BytesIO
+from typing import Optional
+
+import nbtlib
+
+from mca_reader import McaFile
+from text_extractor import rebuild_component
+
+
+def apply_translations(
+    map_path: str,
+    translations_path: str,
+    create_backup: bool = True,
+    dry_run: bool = False,
+    progress_callback=None,
+) -> dict:
+    """
+    Apply translations from a JSON file to the map files.
+
+    Args:
+        map_path: Path to the Minecraft map root directory
+        translations_path: Path to the translation JSON file
+        create_backup: Whether to create .bak files before modifying
+        dry_run: If True, only show what would be done without writing
+        progress_callback: Optional callback(message, progress_0_1)
+
+    Returns:
+        dict with stats: total, applied, failed, skipped
+    """
+    # Load translations
+    with open(translations_path, 'r', encoding='utf-8') as f:
+        trans_data = json.load(f)
+
+    entries = trans_data.get('entries', [])
+    if not entries:
+        raise ValueError("翻译文件中没有条目")
+
+    # Group entries by source file
+    by_file: dict[str, list[dict]] = {}
+    for entry in entries:
+        if not entry.get('translation'):
+            continue
+        sf = entry.get('source_file', '')
+        if sf not in by_file:
+            by_file[sf] = []
+        by_file[sf].append(entry)
+
+    stats = {
+        'total': len(entries),
+        'applied': 0,
+        'failed': 0,
+        'skipped': 0,
+        'files_modified': 0,
+        'files_total': len(by_file),
+    }
+
+    if dry_run:
+        if progress_callback:
+            msg = f"[DRY RUN] 将修改 {len(by_file)} 个文件中的 {len(entries)} 条文本"
+            progress_callback(msg, 1.0)
+        return {**stats, 'dry_run': True}
+
+    # Create backup of entire map directory
+    if create_backup:
+        backup_dir = map_path.rstrip('/\\') + '.bak'
+        if not os.path.exists(backup_dir):
+            if progress_callback:
+                progress_callback(f"创建备份: {backup_dir}", 0.0)
+            shutil.copytree(map_path, backup_dir)
+            stats['backup_path'] = backup_dir
+
+    total_files = len(by_file)
+    for file_idx, (rel_path, file_entries) in enumerate(by_file.items()):
+        full_path = os.path.join(map_path, rel_path)
+
+        if progress_callback:
+            progress_callback(
+                f"处理: {rel_path} ({file_idx + 1}/{total_files})",
+                (file_idx + 1) / total_files
+            )
+
+        if not os.path.exists(full_path):
+            if progress_callback:
+                progress_callback(f"跳过: {rel_path} (文件不存在)", None)
+            stats['skipped'] += len(file_entries)
+            continue
+
+        # Handle level.dat and scoreboard.dat differently
+        if rel_path in ('level.dat', 'data/scoreboard.dat'):
+            try:
+                ok = _apply_to_gzip_nbt(rel_path, full_path, file_entries)
+                if ok:
+                    stats['applied'] += len(file_entries)
+                    stats['files_modified'] += 1
+                else:
+                    stats['failed'] += len(file_entries)
+            except Exception as e:
+                if progress_callback:
+                    progress_callback(f"失败: {rel_path}: {e}", None)
+                stats['failed'] += len(file_entries)
+            continue
+
+        if not rel_path.endswith('.mca'):
+            stats['skipped'] += len(file_entries)
+            continue
+
+        # Apply to .mca file
+        try:
+            ok = _apply_to_mca(full_path, file_entries)
+            if ok:
+                stats['applied'] += len(file_entries)
+                stats['files_modified'] += 1
+            else:
+                stats['failed'] += len(file_entries)
+        except Exception as e:
+            if progress_callback:
+                progress_callback(f"失败: {rel_path}: {e}", None)
+            stats['failed'] += len(file_entries)
+
+    return stats
+
+
+def _entry_to_nbt_path(entry: dict) -> tuple:
+    """Convert a field_path like 'TileEntities[3].Text1' into (path_parts, field_name)."""
+    path = entry.get('field_path', '')
+    # Split by dots
+    parts = path.split('.')
+    return parts
+
+
+def _find_and_replace_in_nbt(nbt_root, entry: dict) -> bool:
+    """Find the target field in an NBT tree and replace its text."""
+    field_path = entry.get('field_path', '')
+    translation = entry.get('translation', '')
+    original_component = entry.get('original_component', '')
+    uid = entry.get('uid', '')
+
+    parts = field_path.split('.')
+    if not parts:
+        return False
+
+    # Navigate to the parent compound, last part is the field name
+    target_field = parts[-1]
+    parent_parts = parts[:-1]
+
+    current = nbt_root
+    for part in parent_parts:
+        # Handle list indexing like TileEntities[3]
+        if '[' in part and ']' in part:
+            name, idx_str = part.split('[', 1)
+            idx = int(idx_str.rstrip(']'))
+            if hasattr(current, 'items') and name in current:
+                lst = current[name]
+                if isinstance(lst, list) and idx < len(lst):
+                    current = lst[idx]
+                else:
+                    return False
+            else:
+                return False
+        else:
+            if hasattr(current, 'items') and part in current:
+                current = current[part]
+            else:
+                return False
+
+    if not hasattr(current, 'items'):
+        return False
+    if target_field not in current:
+        return False
+
+    old_value = str(current[target_field])
+
+    # Rebuild the JSON text component with translation
+    if original_component:
+        new_value = rebuild_component(original_component, translation)
+    else:
+        # Direct string replacement
+        new_value = translation
+
+    # Convert to nbtlib String
+    current[target_field] = nbtlib.String(new_value)
+    return True
+
+
+def _apply_to_mca(mca_path: str, entries: list[dict]) -> bool:
+    """Apply translations to a .mca file."""
+    mca = McaFile(mca_path)
+    applied_any = False
+
+    # Group entries by chunk
+    by_chunk = {}
+    for entry in entries:
+        chunk_x = entry.get('chunk', [0, 0])[0]
+        chunk_z = entry.get('chunk', [0, 0])[1]
+        key = (chunk_x, chunk_z)
+        if key not in by_chunk:
+            by_chunk[key] = []
+        by_chunk[key].append(entry)
+
+    for (cx, cz), chunk_entries in by_chunk.items():
+        if not mca.has_chunk(cx, cz):
+            continue
+
+        raw_bytes = mca.read_chunk_raw(cx, cz)
+        if raw_bytes is None:
+            continue
+
+        try:
+            buf = BytesIO(raw_bytes)
+            nbt_file = nbtlib.File.from_fileobj(buf)
+        except Exception:
+            continue
+
+        # Find the root compound (Level)
+        modified = False
+        for key in nbt_file.keys():
+            child = nbt_file[key]
+            if not hasattr(child, 'items'):
+                continue
+            for entry in chunk_entries:
+                if _find_and_replace_in_nbt(child, entry):
+                    modified = True
+
+        if modified:
+            # Serialize back to NBT bytes
+            with tempfile.NamedTemporaryFile(suffix='.nbt', delete=False) as tmp:
+                tmpname = tmp.name
+            nbt_file.save(tmpname)
+            with open(tmpname, 'rb') as f:
+                new_nbt_bytes = f.read()
+            os.unlink(tmpname)
+
+            mca.write_chunk(cx, cz, new_nbt_bytes)
+            applied_any = True
+
+    mca.close()
+    return applied_any
+
+
+def _apply_to_gzip_nbt(rel_path: str, full_path: str, entries: list[dict]) -> bool:
+    """Apply translations to a gzipped NBT file (level.dat, scoreboard.dat)."""
+
+    with open(full_path, 'rb') as f:
+        compressed = f.read()
+    decompressed = gzip.decompress(compressed)
+
+    buf = BytesIO(decompressed)
+    nbt_file = nbtlib.File.from_fileobj(buf)
+
+    modified = False
+    for key in nbt_file.keys():
+        child = nbt_file[key]
+        if not hasattr(child, 'items'):
+            continue
+        for entry in entries:
+            if _find_and_replace_in_nbt(child, entry):
+                modified = True
+
+    if modified:
+        with tempfile.NamedTemporaryFile(suffix='.nbt', delete=False) as tmp:
+            tmpname = tmp.name
+        nbt_file.save(tmpname)
+        with open(tmpname, 'rb') as f:
+            new_nbt_bytes = f.read()
+        os.unlink(tmpname)
+
+        compressed = gzip.compress(new_nbt_bytes)
+        with open(full_path, 'wb') as f:
+            f.write(compressed)
+        return True
+
+    return False
+
+
+def main():
+    """CLI entry point."""
+    if len(sys.argv) < 3:
+        print("用法: python apply_translation.py <地图目录> <翻译文件.json> [--no-backup] [--dry-run]")
+        sys.exit(1)
+
+    map_path = sys.argv[1]
+    trans_path = sys.argv[2]
+    create_backup = '--no-backup' not in sys.argv
+    dry_run = '--dry-run' in sys.argv
+
+    def progress(msg, pct):
+        if pct is not None:
+            bar = '█' * int(pct * 30) + '░' * (30 - int(pct * 30))
+            print(f"\r{bar} {pct*100:.0f}% - {msg}", end='', flush=True)
+        else:
+            print(f"\n{msg}")
+
+    print(f"应用翻译: {map_path}")
+    stats = apply_translations(map_path, trans_path, create_backup, dry_run, progress)
+
+    print()
+    if dry_run:
+        print(f"[DRY RUN] 将修改 {stats['files_total']} 个文件，{stats['total']} 条文本")
+    else:
+        print(f"完成! 修改了 {stats['files_modified']} 个文件，{stats['applied']} 条文本")
+        if stats.get('backup_path'):
+            print(f"备份: {stats['backup_path']}")
+
+
+if __name__ == '__main__':
+    main()
