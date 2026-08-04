@@ -144,6 +144,40 @@ TAG_Compound("") {
 ```
 注意：Data 下的 SpawnX/Y/Z 是**世界默认生成点**，Player 下的是**玩家个人生成点**。修改世界生成点要改 Data 下的。
 
+### 2.8 书本（书与笔）的存储格式 ⚠️ 两种页面格式
+
+地图中的书存放在箱子的 `Items` 列表里，关键差异在于页面字段 `tag.pages` 的存储格式：
+
+**A. 已签名的书（written_book）— 页面是 JSON 文本组件**
+
+```
+TAG_Compound {   // id="minecraft:written_book"
+    TAG_List("tag") {
+        TAG_List("pages") {
+            [0] = '"Geothermal Facility 3\nQuarterly Report\n..."'   ← 带 JSON 引号的组件
+            [1] = '"Investor Notes:\n\n..."'
+        }
+    }
+}
+```
+
+**B. 未签名的书（writable_book）— 页面是纯字符串**
+
+```
+TAG_Compound {   // id="minecraft:writable_book"
+    TAG_List("tag") {
+        TAG_List("pages") {
+            [0] = 'Reset Checklist'       ← 无引号纯字符串
+            [1] = 'Go to Sanctuary\n...'
+        }
+    }
+}
+```
+
+**⚠️ 经验教训：** 扫描时对非 JSON 的纯字符串页会存 `original_component = json.dumps(text)`（即 `'"Reset Checklist"'`），看起来像 JSON 组件。若写回时统一用 `rebuild_component()` 重建，会在纯字符串页前加一对字面量引号 `'"重置清单"'`，而游戏按纯文本渲染未签名的书 → 玩家看到带引号的异常文本。
+
+**正确做法（本项目 apply_translation.py 的 `is_plain_book_page()`）：** 写回时按**目标字段原值的格式**自适应——路径以 `pages[N]` 结尾且原值不以 `{`/`[`/`"` 开头 → 判定为纯字符串页，直接写入无引号的中文；否则按 JSON 组件用 `rebuild_component()` 重建。这样两种书都能正确写回。
+
 ## 三、maptranslate 工具的完整分析
 
 ### 3.1 技术架构
@@ -176,6 +210,8 @@ data.json  →  lang.json
   [{"SHA256": "abc123...", "TEXT": "Hello World"}, ...]
   ```
 - 用户编辑 lang.json，把 TEXT 改为中文
+
+> **⚠️ 本项目与本思路的关键区别：** 本项目**不在扫描阶段按文本去重**。同一段英文文本可能出现在多个位置（多本相同的书、多个相同告示牌）。若扫描时按文本去重，重复位置会被丢弃、不进翻译集，回写时那些位置没有翻译可写 → 游戏里仍是英文（本项目实际踩过这个坑）。因此本项目扫描**保留所有出现位置**（同一文本每个位置各一条），批量翻译时在 `translator.batch_translate()` 内按唯一原文去重、只调一次引擎，再把结果广播给所有相同位置——既不多发请求，又不漏掉任何位置。
 
 ### 3.4 模式 4：应用翻译到 data.json
 ```
@@ -250,6 +286,16 @@ type Entities struct {
 - Minecraft 1.8 的 .mca chunk 前有一个**压缩方式字节**（在长度字段后）
 - 值是 `2` 表示 zlib
 - 解压/压缩时要注意这个字节不能丢
+
+### 4.7 ⚠️ 扫描阶段不要按文本去重（血泪教训）
+- **错误做法**：扫描时按 `(原文, 类型)` 去重，只保留第一次出现的文本
+  - 同一段英文出现在多个位置（多本相同的书、多个相同的告示牌），重复位置被丢弃
+  - 翻译集里根本没有那些位置 → 回写时无处可写 → 游戏里仍是英文
+  - 本项目曾因此漏翻整本书（测试地图书本 7 条实际是 9 条，去重吞掉 2 条）
+- **正确做法**：
+  - **扫描保留所有出现位置**（每个位置一条，靠 `uid` 唯一标识，写回按坐标+字段定位）
+  - **翻译阶段去重**：`translator.batch_translate()` 按唯一原文只调一次引擎，结果广播给所有相同位置
+  - 这样既省翻译请求，又不漏任何位置
 
 ## 五、可视化工具的产品构想
 

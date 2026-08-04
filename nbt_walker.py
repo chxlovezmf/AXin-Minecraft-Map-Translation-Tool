@@ -6,7 +6,6 @@ Walks the decoded NBT tree recursively, identifies translatable text fields
 
 import os
 import json
-import hashlib
 import gzip
 from io import BytesIO
 from typing import Any, Callable, Optional
@@ -232,21 +231,26 @@ def _process_string_value(value, key, current_path, source_file,
 
     # Commands need special handling
     if key == 'Command':
+        stripped = value.strip()
+        # Store the FULL command string as original_component so write-back can
+        # rebuild it in place (rebuild_component on a bare entitydata string
+        # would replace the whole Command and break the command block).
+        if stripped.startswith(('"', '{', '[')):
+            # NPC dialog stored as a JSON text component command,
+            # e.g. Command = "These are some money." or {"text":"..."}.
+            text = extract_plain_text(value)
+            if is_valid_text(text):
+                _append_command_entry(text, value, current_path, source_file,
+                                      chunk_x, chunk_z, bx, by, bz,
+                                      entity_uuid, entries)
+            return
         extracted = extract_customname_from_command(value)
         if extracted:
             text = extract_plain_text(extracted)
             if is_valid_text(text):
-                uid = make_uid(entity_uuid, bx, by, bz, text, current_path)
-                entries.append(TextEntry(
-                    uid=uid,
-                    source_file=source_file,
-                    chunk_x=chunk_x, chunk_z=chunk_z,
-                    block_x=bx, block_y=by, block_z=bz,
-                    field_path=current_path,
-                    text_type='command',
-                    original_text=text,
-                    original_component=extracted,
-                ))
+                _append_command_entry(text, value, current_path, source_file,
+                                      chunk_x, chunk_z, bx, by, bz,
+                                      entity_uuid, entries)
         return
 
     # Sign texts, CustomName, etc.
@@ -285,24 +289,28 @@ def _process_string_value(value, key, current_path, source_file,
     ))
 
 
+def _append_command_entry(text, original_component, current_path, source_file,
+                          chunk_x, chunk_z, bx, by, bz, entity_uuid, entries):
+    """Create a command TextEntry from extracted dialog text."""
+    uid = make_uid(entity_uuid, bx, by, bz, text, current_path)
+    entries.append(TextEntry(
+        uid=uid,
+        source_file=source_file,
+        chunk_x=chunk_x, chunk_z=chunk_z,
+        block_x=bx, block_y=by, block_z=bz,
+        field_path=current_path,
+        text_type='command',
+        original_text=text,
+        original_component=original_component,
+    ))
+
+
 def is_likely_json_component(s: str) -> bool:
     """Check if a string looks like a JSON text component."""
     if not s:
         return False
     s = s.strip()
     return s.startswith('{') or s.startswith('[') or s.startswith('"')
-
-
-def deduplicate_entries(entries: list[TextEntry]) -> list[TextEntry]:
-    """Remove duplicate entries by SHA256 hash of the original text."""
-    seen = set()
-    deduped = []
-    for entry in entries:
-        h = hashlib.sha256(entry.original_text.encode('utf-8')).hexdigest()
-        if h not in seen:
-            seen.add(h)
-            deduped.append(entry)
-    return deduped
 
 
 def scan_map(map_path: str, progress_callback: Optional[Callable[[str, float], None]] = None) -> ScanResult:
@@ -495,10 +503,7 @@ def scan_map(map_path: str, progress_callback: Optional[Callable[[str, float], N
             pass
 
     if progress_callback:
-        progress_callback("去重...", 0.95)
-
-    # Deduplicate
-    all_entries = deduplicate_entries(all_entries)
+        progress_callback("整理结果...", 0.95)
 
     elapsed = (time.time() - start_time) * 1000
 

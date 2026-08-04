@@ -1,11 +1,12 @@
 """Machine translation integration for Minecraft Map Translation Tool.
 
-Supports multiple engines: Google, MyMemory (free), Baidu, and
+Supports multiple engines: Google, Bing, Baidu, and
 OpenAI-compatible (ChatGPT, DeepSeek, 通义千问, etc.).
 """
 
 from typing import Optional
 import threading
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 
@@ -21,11 +22,6 @@ ENGINES = {
         "label": "Google 翻译",
         "hint": "需借助梯子访问 google.com",
         "has_batch": False,
-    },
-    "MyMemory": {
-        "label": "MyMemory",
-        "hint": "免费在线翻译，国内可用，无需配置",
-        "has_batch": True,
     },
     "Bing": {
         "label": "必应翻译 (Bing)",
@@ -58,9 +54,15 @@ ENGINES = {
 
 # Per-engine configuration (persistent per session)
 _engine_configs: dict[str, dict] = {}
-# Bing auth token cache
-_bing_token: Optional[str] = None
-_bing_token_expires: float = 0
+# Bing translator session cache (ttranslatev3 endpoint)
+_bing_session = None        # requests.Session with translator page cookies
+_bing_key = ""              # from params_AbusePreventionHelper[0]
+_bing_token = ""            # from params_AbusePreventionHelper[1]
+_bing_ig = ""               # IG:"..." from page
+_bing_iid = ""              # data-iid from <div id="rich_tta">
+_bing_count = 0             # per-request counter for IID
+_bing_expires: float = 0
+_bing_lock = threading.Lock()
 
 
 def get_engine_config(engine: str) -> dict:
@@ -103,14 +105,6 @@ def _get_translator(engine: str, source='en', target='zh-CN'):
     if engine == "Bing":
         return None  # handled via _bing_translate
 
-    if engine == "MyMemory":
-        from deep_translator import MyMemoryTranslator
-        lang_map = {"en": "english", "zh-CN": "chinese simplified", "auto": "auto"}
-        return MyMemoryTranslator(
-            source=lang_map.get(source, source),
-            target=lang_map.get(target, target),
-        )
-
     if engine == "百度":
         cfg = _engine_configs.get("百度", {})
         if not cfg.get("appid") or not cfg.get("appkey"):
@@ -125,73 +119,150 @@ def _get_translator(engine: str, source='en', target='zh-CN'):
     return None
 
 
+_HTML_TAG_RE = re.compile(r'<[^>]*>')
+_RATE_LIMIT_HINTS = (
+    "MYMEMORY WARNING",
+    "YOU USED ALL AVAILABLE FREE",
+    "TOO MANY REQUESTS",
+    "API RATE LIMIT",
+)
+
+
+def _sanitize_translation(result: Optional[str]) -> Optional[str]:
+    """Clean translation output before it's written into the map.
+
+    Engines occasionally return junk — MyMemory leaks HTML tags
+    (e.g. '<g id="1">') into the translated text, and rate-limit warnings can
+    arrive as a "successful" response body. Strip tags, collapse whitespace,
+    and treat rate-limit spam as a failure (None).
+    """
+    if not result:
+        return result
+    cleaned = _HTML_TAG_RE.sub('', result)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    if not cleaned:
+        return None
+    if any(hint in cleaned.upper() for hint in _RATE_LIMIT_HINTS):
+        return None
+    return cleaned
+
+
 def _google_translate(text: str, source='en', target='zh-CN') -> Optional[str]:
-    """Translate via Google Translate using direct HTTP requests with timeout."""
+    """Translate via Google's mobile HTML endpoint.
+
+    Uses translate.google.com/m (the mobile web page) instead of the
+    translate_a/single JSON API, which returns HTTP 429 (rate limit) frequently.
+    """
     import urllib.parse
     try:
         resp = requests.get(
-            "https://translate.googleapis.com/translate_a/single",
-            params={
-                "client": "gtx",
-                "sl": source,
-                "tl": target,
-                "dt": "t",
-                "q": text,
-            },
+            "https://translate.google.com/m",
+            params={"sl": source, "tl": target, "q": text},
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
             timeout=HTTP_TIMEOUT,
         )
+        if resp.status_code == 429:
+            return None
         resp.raise_for_status()
-        data = resp.json()
-        # Parse Google's response format: [[["translation","original",...]],...]
-        parts = []
-        for item in data[0]:
-            if item[0]:
-                parts.append(item[0])
-        return " ".join(parts) if parts else None
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(resp.text, "html.parser")
+        el = (soup.find("div", {"class": "result-container"})
+              or soup.find("div", {"class": "t0"}))
+        return el.get_text().strip() if el else None
     except Exception:
         return None
+
+
+def _init_bing_session():
+    """Fetch bing.com/translator and scrape the ttranslatev3 anti-abuse params."""
+    global _bing_session, _bing_key, _bing_token, _bing_ig, _bing_iid, _bing_count, _bing_expires
+    from bs4 import BeautifulSoup
+    import time
+    if _bing_session is not None and time.time() < _bing_expires:
+        return True
+    session = requests.Session()
+    hdr = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    resp = session.get("https://www.bing.com/translator", headers=hdr, timeout=10)
+    if resp.status_code != 200:
+        return False
+    text = resp.text
+    m = re.search(r'var params_AbusePreventionHelper = \[(.*?)\];', text)
+    if not m:
+        return False
+    abuse = m.group(1).replace('"', '').split(',')
+    if len(abuse) < 2:
+        return False
+    ig_m = re.search(r'IG:"(.*?)",', text)
+    if not ig_m:
+        return False
+    soup = BeautifulSoup(text, "html.parser")
+    iid_div = soup.find("div", {"id": "rich_tta"})
+    iid = iid_div["data-iid"] if iid_div and iid_div.has_attr("data-iid") else ""
+    if not iid:
+        return False
+    _bing_session = session
+    _bing_key = abuse[0]
+    _bing_token = abuse[1]
+    _bing_ig = ig_m.group(1)
+    _bing_iid = iid
+    _bing_count = 0
+    _bing_expires = time.time() + 240  # refresh every 4 min
+    return True
 
 
 def _bing_translate(text: str, source='en', target='zh') -> Optional[str]:
-    """Translate via Microsoft Edge / Bing free API — no key needed, works in China."""
-    global _bing_token, _bing_token_expires
-    try:
-        # Step 1: cached auth token (5 min expiry)
-        import time
-        if not _bing_token or time.time() > _bing_token_expires:
-            auth = requests.get(
-                "https://edge.microsoft.com/translate/auth",
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-                timeout=5,
-            )
-            auth.raise_for_status()
-            _bing_token = auth.text.strip()
-            _bing_token_expires = time.time() + 240  # refresh every 4 min
+    """Translate via Bing's free ttranslatev3 endpoint (no key needed).
 
-        # Step 2: translate
-        lang_map = {"zh-CN": "zh-Hans", "en": "en", "auto": "auto"}
-        tgt = lang_map.get(target, target)
-        src = lang_map.get(source, source)
-        resp = requests.post(
-            "https://api-edge.cognitive.microsofttranslator.com/translate",
-            params={"from": src, "to": tgt, "api-version": "3.0"},
-            headers={
-                "Authorization": f"Bearer {_bing_token}",
-                "Content-Type": "application/json",
-                "User-Agent": "Mozilla/5.0",
-            },
-            json=[{"Text": text}],
-            timeout=5,
-        )
-        if resp.status_code == 429:
-            # Rate limited — clear token and return None
-            _bing_token = None
-            return None
-        resp.raise_for_status()
-        result = resp.json()
-        return result[0]["translations"][0]["text"]
-    except Exception:
-        return None
+    The old edge.microsoft.com/translate/auth flow returns 404 since Microsoft
+    deprecated it; bing.com/ttranslatev3 is what the translator web page uses now.
+    Bing intermittently answers business-level 400 ({"statusCode":400}) even for
+    valid requests, so we refresh the session and retry once on such responses.
+    """
+    global _bing_session, _bing_expires, _bing_count
+    lang_map = {"zh-CN": "zh-Hans", "en": "en", "auto": "auto-detect"}
+    tgt = lang_map.get(target, target)
+    src = lang_map.get(source, source)
+    for attempt in range(2):
+        with _bing_lock:
+            try:
+                if not _init_bing_session():
+                    return None
+                _bing_count += 1
+                url = f"https://www.bing.com/ttranslatev3?isVertical=1&&IG={_bing_ig}&IID={_bing_iid}.{_bing_count}"
+                data = {
+                    "fromLang": src,
+                    "text": text,
+                    "to": tgt,
+                    "token": _bing_token,
+                    "key": _bing_key,
+                }
+                headers = {
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                    "Accept": "application/json, text/plain, */*",
+                    "Accept-Language": "en-US,en;q=0.9",
+                    "Referer": "https://www.bing.com/translator",
+                    "Origin": "https://www.bing.com",
+                }
+                resp = _bing_session.post(url, data=data, headers=headers, timeout=8)
+                if resp.status_code == 429:
+                    _bing_session = None
+                    _bing_expires = 0
+                    return None
+                resp.raise_for_status()
+                result = resp.json()
+                # Business-level error response: {"statusCode":400,"errorMessage":""}
+                if not isinstance(result, list) or not result:
+                    _bing_session = None
+                    _bing_expires = 0
+                    continue
+                return result[0]["translations"][0]["text"]
+            except Exception:
+                return None
+    return None
 
 
 def _openai_translate(text: str, source='en', target='zh-CN') -> Optional[str]:
@@ -234,19 +305,21 @@ def translate_text(text: str, source='en', target='zh-CN', engine='Google') -> O
         return text
 
     if engine == "OpenAI 兼容":
-        return _openai_translate(text, source, target)
-    if engine == "Google":
-        return _google_translate(text, source, target)
-    if engine == "Bing":
-        return _bing_translate(text, source, target)
-
-    translator = _get_translator(engine, source, target)
-    if translator:
-        try:
-            return translator.translate(text)
-        except Exception:
-            pass
-    return None
+        result = _openai_translate(text, source, target)
+    elif engine == "Google":
+        result = _google_translate(text, source, target)
+    elif engine == "Bing":
+        result = _bing_translate(text, source, target)
+    else:
+        translator = _get_translator(engine, source, target)
+        if translator:
+            try:
+                result = translator.translate(text)
+            except Exception:
+                result = None
+        else:
+            result = None
+    return _sanitize_translation(result)
 
 
 # ── Batch translate ──
@@ -306,7 +379,7 @@ def batch_translate(
             for text in chunk:
                 if cancel_event and cancel_event.is_set():
                     return 0
-                t = _openai_translate(text, source, target)
+                t = _sanitize_translation(_openai_translate(text, source, target))
                 result_chunk.append(t)
         else:
             try:
@@ -315,7 +388,7 @@ def batch_translate(
                     batch_results = translator.translate_batch(chunk)
                     if batch_results is None or len(batch_results) != len(chunk):
                         raise ValueError("translate_batch returned unexpected results")
-                    result_chunk = batch_results
+                    result_chunk = [_sanitize_translation(t) for t in batch_results]
                 else:
                     for text in chunk:
                         if cancel_event and cancel_event.is_set():

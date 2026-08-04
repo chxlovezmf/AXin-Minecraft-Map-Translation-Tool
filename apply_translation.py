@@ -14,6 +14,7 @@ import sys
 import shutil
 import zlib
 import gzip
+import re
 import tempfile
 from io import BytesIO
 from typing import Optional
@@ -145,6 +146,40 @@ def _entry_to_nbt_path(entry: dict) -> tuple:
     return parts
 
 
+def is_plain_book_page(field_path: str, value: str) -> bool:
+    """Check if an NBT book page field holds a plain string (not a JSON component).
+
+    Minecraft stores written_book pages as JSON text components but
+    writable_book (unsigned book) pages as plain strings. Write-back must
+    preserve each format — wrapping a plain string in JSON quotes makes the
+    game render the literal quotes.
+    """
+    if not re.search(r'pages\[\d+\]$', field_path):
+        return False
+    s = (value or '').strip()
+    return not (s.startswith('{') or s.startswith('[') or s.startswith('"'))
+
+
+def _rebuild_command(original_command: str, translation: str) -> str:
+    """Rebuild a Command field with the translation, preserving command structure.
+
+    Handles three formats:
+    - JSON text component command (starts with '"'): whole string IS the
+      component, so replace it wholesale.
+    - entitydata/summon-style command containing CustomName:"...": only the
+      quoted CustomName text is replaced, keeping the prefix/UUID/attributes.
+    - Anything else: fall back to rebuild_component.
+    """
+    stripped = original_command.strip()
+    if stripped.startswith('"'):
+        return rebuild_component(stripped, translation)
+    m = re.search(r'(CustomName:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")', original_command)
+    if m:
+        escaped = translation.replace('\\', '\\\\').replace('"', '\\"')
+        return original_command[:m.start(2)] + escaped + original_command[m.end(2):]
+    return rebuild_component(stripped, translation)
+
+
 def _find_and_replace_in_nbt(nbt_root, entry: dict) -> bool:
     """Find the target field in an NBT tree and replace its text."""
     field_path = entry.get('field_path', '')
@@ -182,14 +217,43 @@ def _find_and_replace_in_nbt(nbt_root, entry: dict) -> bool:
 
     if not hasattr(current, 'items'):
         return False
+
+    # target_field may itself be a list index, e.g. 'pages[0]' for book pages
+    m = re.match(r'^(.+)\[(\d+)\]$', target_field)
+    if m:
+        name, idx_str = m.groups()
+        idx = int(idx_str)
+        if name not in current:
+            return False
+        lst = current[name]
+        if not isinstance(lst, list) or idx >= len(lst):
+            return False
+        old_value = str(lst[idx])
+        # Book pages come in two storage formats: writable_book stores plain
+        # strings, written_book stores JSON text components. Rebuild the page
+        # in its original format — wrapping a plain string in JSON quotes would
+        # make the game render the literal quotes.
+        if is_plain_book_page(field_path, old_value):
+            new_value = translation
+        elif original_component:
+            new_value = rebuild_component(original_component, translation)
+        else:
+            new_value = rebuild_component(old_value, translation)
+        lst[idx] = nbtlib.String(new_value)
+        return True
+
     if target_field not in current:
         return False
 
     old_value = str(current[target_field])
 
-    # Rebuild the JSON text component with translation
+    # Rebuild the text. Command fields keep their command structure; other
+    # JSON text components are rebuilt wholesale.
     if original_component:
-        new_value = rebuild_component(original_component, translation)
+        if target_field == 'Command':
+            new_value = _rebuild_command(original_component, translation)
+        else:
+            new_value = rebuild_component(original_component, translation)
     else:
         # Direct string replacement
         new_value = translation
