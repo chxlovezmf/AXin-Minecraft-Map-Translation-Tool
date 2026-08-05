@@ -46,8 +46,9 @@ def is_valid_text(text: str) -> bool:
     """Check if the extracted text is valid translatable content."""
     if not text or not text.strip():
         return False
+    stripped = text.strip()
     # Skip pure numeric
-    if text.strip().isdigit():
+    if stripped.isdigit():
         return False
     # Skip Minecraft resource identifiers
     if text.startswith('minecraft:') or text.startswith('textures/'):
@@ -55,8 +56,10 @@ def is_valid_text(text: str) -> bool:
     # Skip block/item IDs
     if text.startswith('block.') or text.startswith('item.'):
         return False
-    # Skip very short irrelevant strings
-    if len(text.strip()) <= 1:
+    # Skip single non-CJK characters (e.g. '@' placeholder CustomName).
+    # Single CJK chars are valid — translated maps commonly have one-character
+    # words like '钱' (money), and dropping them hides real translations.
+    if len(stripped) == 1 and not ('一' <= stripped <= '鿿'):
         return False
     return True
 

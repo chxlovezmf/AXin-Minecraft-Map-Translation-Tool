@@ -297,7 +297,63 @@ type Entities struct {
   - **翻译阶段去重**：`translator.batch_translate()` 按唯一原文只调一次引擎，结果广播给所有相同位置
   - 这样既省翻译请求，又不漏任何位置
 
-## 五、可视化工具的产品构想
+### 4.8 ⚠️ 扫描过滤单字符文本会吞掉翻译后的单字词
+- **现象**：全量往返测试时，翻译回写后重扫条目数变少（如 729 → 715）。逐字段核对 NBT 原始数据，**数据并未丢失**——丢失的是那些被翻译成**单汉字**的条目（`money`→`钱`、`chunk`→`块`、`The`→`这`），它们被扫描器的 `len(text)<=1` 过滤掉了。
+- **后果**：字段在游戏里正常显示，但工具扫不到 → 用户无法编辑/导出/再次翻译这些条目，重复翻译会"漏翻"。多语言（任意语言→中文）场景翻译出单字词更常见，问题更明显。
+- **正确做法**：`is_valid_text()` 里单字符过滤改为**只过滤非 CJK 的单字符**——`@` 这类占位 `CustomName` 仍被过滤，而单汉字（`'一' <= ch <= '鿿'`）保留。实测：英文原版 729 条、翻译后重扫仍 729 条，14 条单字 CJK 全部保留。
+
+## 五、语言选项与多语言翻译（2026-08-05 新增）
+
+批量翻译支持**任意源语言 → 目标语言**，不再固定"英文→中文"。
+
+### 5.1 语言表与引擎码映射
+
+`translator.py` 定义 `LANGUAGES` 表：每条目是内部**规范语言码**（同时被 Google / deep_translator 理解）+ GUI 显示 label + 各引擎特有语言码。
+
+| 规范码 | label | Bing 码 | 百度码 |
+|--------|-------|---------|--------|
+| auto | 自动检测 | auto-detect | auto |
+| zh-CN | 简体中文 | zh-Hans | zh |
+| zh-TW | 繁体中文 | zh-Hant | cht |
+| ja | 日语 | ja | jp |
+| ko | 韩语 | ko | kor |
+| fr | 法语 | fr | fra |
+| ... | ... | ... | ... |
+
+`engine_lang_code(code, engine)` 把规范码换算成引擎码。三个关键映射（实测确认）：
+- **Bing 不认 `zh-CN`/`zh-TW`**，简体是 `zh-Hans`、繁体是 `zh-Hant`、自动检测是 `auto-detect`
+- **百度不认 `zh-CN`**，简体是 `zh`、繁体是 `cht`——旧代码把 `target='zh-CN'` 直接传给百度会抛 `LanguageNotSupportedException`，导致百度引擎一直构造失败返回 None（**本次顺带修复**）
+- Google 直接用规范码
+
+### 5.2 GUI 与透传
+
+`app.py` 的 `BatchTranslateDialog` 增加"翻译语言"区：**源语言**下拉（默认"自动检测"，可选英/日/韩/法等）+ **目标语言**下拉（默认"简体中文"）。确认框显示 `{源语言} → {目标语言}`。选择结果经 `_start_batch_translate` → `_batch_worker` 透传给 `batch_translate(source=, target=)`。
+
+### 5.3 验证要点
+
+- 各引擎对 `source='auto'` 都原生支持（Google/Bing/百度实测通过）
+- 往返测试：英文原版 → `auto→zh-CN` → 回写 → 重扫，729 条全部生效、0 失败、0 空
+- GUI 对话框需真机验证（无头环境无法启动 customtkinter）
+
+### 5.4 引擎配置持久化 + 大模型多配置（2026-08-06 新增）
+
+**痛点**：每次选大模型翻译都要重填 API Key / 接口地址 / 模型，很麻烦。
+
+**存储结构**（`translator.py`）：
+- 配置文件 `CONFIG_FILE = 程序目录/config.json`，模块加载时 `_load_config()` 读入，任何配置变更后 `_save_config()` 落盘（`indent=2, ensure_ascii=False`）。损坏/缺失时静默容错。
+- `_engine_configs` 对**大模型引擎改为 `{profile_name: {api_key, base_url, model}}` 多配置字典** + `_active_openai` 记录当前激活名；**百度保持单配置** `{appid, appkey}`。两者都落盘。
+- 大模型新增 helpers：`get_openai_profiles()`、`get_openai_profile(name)`、`get_active_openai()`（激活项或回退首项）、`get_active_openai_name()`、`set_active_openai(name)`、`add_openai_profile(name, config)`（新增即激活）、`delete_openai_profile(name)`（删激活项回退首项，删空置 None）。
+- `is_engine_configured('OpenAI 兼容')` = 存在激活配置；`set_engine_config('百度', ...)` 现在会持久化（旧版只写内存 dict）。
+
+**GUI**（`app.py`）：
+- `BatchTranslateDialog` 选中「大模型翻译」时显示配置下拉 + 「管理配置」按钮，其余引擎隐藏；`_confirm` 返回 `openai_profile`。
+- `ProfileManagerDialog`：列表展示已保存配置（模型 + [当前] 标记），支持「设为当前 / 新建配置 / 删除」。
+- `ProfileEditDialog`：新建配置表单（配置名 + API Key + 接口地址 + 模型），保存即激活。
+- `_start_batch_translate`：选大模型时用下拉选中的配置 `set_active_openai()`；无任何配置则引导打开管理对话框新建。
+
+**验证**：临时脚本覆盖 保存→重载→切换→删除回退→删空→损坏容错 全链路，全部通过。GUI 需真机验证。
+
+## 六、可视化工具的产品构想
 
 ### 5.1 核心架构设计
 ```
@@ -387,7 +443,7 @@ type Entities struct {
 - 命令方块中的文本嵌套在 Command 字符串中，需要额外解析
 - 部分文本（如实体 id）不能翻译，需要智能过滤
 
-## 六、参考资料
+## 七、参考资料
 
 ### 格式规范
 - Minecraft 1.8 的 NBT 格式：`https://minecraft.wiki/w/NBT_format`

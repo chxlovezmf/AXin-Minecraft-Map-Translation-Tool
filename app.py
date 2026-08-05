@@ -20,7 +20,12 @@ from writer import (
     apply_translations_from_dict, generate_replacement_guide
 )
 from apply_translation import apply_translations
-from translator import batch_translate, ENGINES, is_engine_configured, get_engine_config, set_engine_config
+from translator import (
+    batch_translate, ENGINES, is_engine_configured, get_engine_config, set_engine_config,
+    LANGUAGES, lang_label, lang_code,
+    get_openai_profiles, get_openai_profile, get_active_openai, get_active_openai_name,
+    set_active_openai, add_openai_profile, delete_openai_profile, CONFIG_FILE,
+)
 
 ctk.set_appearance_mode("system")
 ctk.set_default_color_theme("blue")
@@ -494,14 +499,30 @@ class TranslationTool(ctk.CTk):
 
         scope = dialog.result["scope"]
         engine = dialog.result["engine"]
+        source = dialog.result.get("source", "auto")
+        target = dialog.result.get("target", "zh-CN")
 
-        # Check engine config (e.g. Baidu needs API keys, OpenAI needs base_url)
-        if ENGINES.get(engine, {}).get("needs_config") and not is_engine_configured(engine):
+        # Check engine config (e.g. Baidu needs API keys, OpenAI needs a profile)
+        if engine == "OpenAI 兼容":
+            profile = dialog.result.get("openai_profile")
+            if not profile:
+                if not get_openai_profiles():
+                    messagebox.showinfo("提示", "还没有大模型配置。\n请先新建一套（API Key / 接口地址 / 模型）。")
+                    manager = ProfileManagerDialog(self)
+                    self.wait_window(manager)
+                    profile = get_active_openai_name()
+                    if not profile:
+                        return
+                else:
+                    messagebox.showinfo("提示", "请先在配置下拉中选择要使用的大模型配置。")
+                    return
+            set_active_openai(profile)  # make selected profile active for this batch
+        elif ENGINES.get(engine, {}).get("needs_config") and not is_engine_configured(engine):
             cred_dialog = EngineConfigDialog(self, engine)
             self.wait_window(cred_dialog)
             if not cred_dialog.result:
                 return
-            set_engine_config(engine, cred_dialog.result)
+            set_engine_config(engine, cred_dialog.result)  # persisted to config.json
 
         self._trans_engine_label = ENGINES.get(engine, {}).get("label", engine)
         self._trans_engine = engine
@@ -532,6 +553,7 @@ class TranslationTool(ctk.CTk):
 
         if not messagebox.askyesno("确认批量翻译",
                                     f"将对 {len(targets)} 条文本进行机器翻译\n"
+                                    f"语言: {lang_label(source)} → {lang_label(target)}\n"
                                     "已有翻译的条目会被覆盖。\n是否继续？"):
             return
 
@@ -550,7 +572,7 @@ class TranslationTool(ctk.CTk):
         self._pull_trans_progress()
 
         texts = [e.original_text for e in targets]
-        threading.Thread(target=self._batch_worker, args=(targets, texts), daemon=True).start()
+        threading.Thread(target=self._batch_worker, args=(targets, texts, source, target), daemon=True).start()
 
     def _pull_trans_progress(self):
         """Recurring progress monitor — fires every ~100ms during translation."""
@@ -569,12 +591,13 @@ class TranslationTool(ctk.CTk):
         self.progress_bar.set(pct)
         self._after(100, self._pull_trans_progress)
 
-    def _batch_worker(self, targets, texts):
+    def _batch_worker(self, targets, texts, source='auto', target='zh-CN'):
         def pc(current, total, preview):
             self._trans_progress = current
             self._trans_preview = preview
 
-        translations = batch_translate(texts, engine=self._trans_engine,
+        translations = batch_translate(texts, source=source, target=target,
+                                       engine=self._trans_engine,
                                        progress_callback=pc,
                                        cancel_event=self._cancel_event)
 
@@ -826,12 +849,165 @@ class EngineConfigDialog(ctk.CTkToplevel):
         self.destroy()
 
 
+class ProfileManagerDialog(ctk.CTkToplevel):
+    """Manage saved OpenAI-compatible model profiles: list / switch / add / delete."""
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.result = None
+        self.title("大模型配置管理")
+        self.geometry("480x380")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        ctk.CTkLabel(self, text="已保存的大模型配置",
+                     font=("Microsoft YaHei", 15, "bold")).pack(pady=(15, 5))
+
+        hint = ("配置保存在 config.json，下次启动自动加载。\n"
+                "列表中的配置可切换为当前使用，也可删除或新建。")
+        ctk.CTkLabel(self, text=hint, font=("Microsoft YaHei", 11),
+                     text_color="gray", justify="left").pack(padx=30, anchor="w")
+
+        self._tree = ttk.Treeview(self, columns=("name", "model"), show="tree headings",
+                                  height=6)
+        self._tree.heading("#0", text="配置名")
+        self._tree.heading("name", text="配置名")
+        self._tree.heading("model", text="模型")
+        self._tree.column("#0", width=0, stretch=False)
+        self._tree.column("name", width=140)
+        self._tree.column("model", width=160)
+        self._tree.pack(fill="both", expand=True, padx=30, pady=(10, 8))
+
+        self._populate()
+
+        btn_frame = ctk.CTkFrame(self, fg_color="transparent")
+        btn_frame.pack(pady=(0, 15))
+        ctk.CTkButton(btn_frame, text="设为当前", command=self._activate,
+                       fg_color=PRIMARY, width=90).pack(side="left", padx=5)
+        ctk.CTkButton(btn_frame, text="新建配置", command=self._add_new,
+                       fg_color=SUCCESS, hover_color=SUCCESS_HOVER, width=90).pack(side="left", padx=5)
+        ctk.CTkButton(btn_frame, text="删除", command=self._delete,
+                       fg_color=DANGER, hover_color=DANGER_HOVER, width=70).pack(side="left", padx=5)
+        ctk.CTkButton(btn_frame, text="关闭", command=self.destroy, width=70).pack(side="left", padx=5)
+
+        self.update_idletasks()
+        pw, ph = parent.winfo_width(), parent.winfo_height()
+        px, py = parent.winfo_x(), parent.winfo_y()
+        self.geometry(f"480x380+{px + (pw - 480)//2}+{py + (ph - 380)//2}")
+
+    def _populate(self):
+        self._tree.delete(*self._tree.get_children())
+        profiles = get_openai_profiles()
+        active = get_active_openai_name()
+        for name in profiles:
+            cfg = get_openai_profile(name)
+            model = cfg.get("model", "—")
+            self._tree.insert("", "end", iid=name, text=name,
+                              values=(name, f"{model}{'  [当前]' if name == active else ''}"))
+        if getattr(self, "_empty_hint", None):
+            self._empty_hint.destroy()
+            self._empty_hint = None
+        if not profiles:
+            self._empty_hint = ctk.CTkLabel(self, text="尚未保存任何配置，请点击「新建配置」添加。",
+                                            font=("Microsoft YaHei", 11),
+                                            text_color="gray")
+            self._empty_hint.pack(pady=(5, 5))
+
+    def _activate(self):
+        sel = self._tree.selection()
+        if not sel:
+            messagebox.showinfo("提示", "请先选择要切换的配置")
+            return
+        set_active_openai(sel[0])
+        self._populate()
+
+    def _delete(self):
+        sel = self._tree.selection()
+        if not sel:
+            messagebox.showinfo("提示", "请先选择要删除的配置")
+            return
+        name = sel[0]
+        if not messagebox.askyesno("确认删除", f"确定删除配置「{name}」吗？\n删除后不可恢复。"):
+            return
+        delete_openai_profile(name)
+        self._populate()
+        if not get_openai_profiles():
+            messagebox.showinfo("提示", "已删除最后一个配置。\n可点击「新建配置」添加新的大模型。")
+
+    def _add_new(self):
+        dlg = ProfileEditDialog(self, is_new=True)
+        self.wait_window(dlg)
+        if dlg.result:
+            name = dlg.result.pop("profile_name", "default").strip() or "default"
+            add_openai_profile(name, dlg.result)
+            self._populate()
+
+
+class ProfileEditDialog(ctk.CTkToplevel):
+    """Form to create a new OpenAI profile (name + api_key + base_url + model)."""
+    def __init__(self, parent, is_new=True):
+        super().__init__(parent)
+        self.result = None
+        self.title("新建大模型配置")
+        self.geometry("480x360")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        ctk.CTkLabel(self, text="新建大模型配置",
+                     font=("Microsoft YaHei", 15, "bold")).pack(pady=(15, 5))
+
+        info = ENGINES["OpenAI 兼容"]
+        url = info.get("config_url", "")
+        if url:
+            ctk.CTkLabel(self, text=url, font=("Microsoft YaHei", 11),
+                         text_color="gray").pack(pady=(0, 5))
+
+        frame = ctk.CTkFrame(self, fg_color="transparent")
+        frame.pack(padx=30, fill="x")
+
+        self._entries = {}
+        fields = [{"key": "profile_name", "label": "配置名称",
+                   "placeholder": "如：DeepSeek / OpenAI / 通义千问"}] + info["config_fields"]
+        for field in fields:
+            key = field["key"]
+            label_text = field.get("label", key)
+            placeholder = field.get("placeholder", f"输入{label_text}")
+            ctk.CTkLabel(frame, text=f"{label_text}:", font=("Microsoft YaHei", 12)).pack(anchor="w")
+            show = "*" if field.get("secret") else ""
+            entry = ctk.CTkEntry(frame, placeholder_text=placeholder, show=show)
+            entry.pack(fill="x", pady=(0, 8))
+            self._entries[key] = entry
+
+        btn_frame = ctk.CTkFrame(self, fg_color="transparent")
+        btn_frame.pack(pady=(15, 0))
+        ctk.CTkButton(btn_frame, text="保存", command=self._confirm,
+                       fg_color=PRIMARY).pack(side="left", padx=5)
+        ctk.CTkButton(btn_frame, text="取消", command=self.destroy).pack(side="left", padx=5)
+
+        self.update_idletasks()
+        pw, ph = parent.winfo_width(), parent.winfo_height()
+        px, py = parent.winfo_x(), parent.winfo_y()
+        self.geometry(f"480x360+{px + (pw - 480)//2}+{py + (ph - 360)//2}")
+
+    def _confirm(self):
+        result = {}
+        for key, entry in self._entries.items():
+            val = entry.get().strip()
+            if not val:
+                messagebox.showwarning("提示", "请填写所有配置项")
+                return
+            result[key] = val
+        self.result = result
+        self.destroy()
+
+
 class BatchTranslateDialog(ctk.CTkToplevel):
     def __init__(self, parent, total, untranslated):
         super().__init__(parent)
         self.result = None
         self.title("批量翻译")
-        self.geometry("440x400")
+        self.geometry("440x600")
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
@@ -850,6 +1026,31 @@ class BatchTranslateDialog(ctk.CTkToplevel):
             ctk.CTkRadioButton(self, text=label, variable=self._var,
                                 value=val, font=("Microsoft YaHei", 12)).pack(anchor="w", padx=30, pady=2)
 
+        # ── Translation language selector ──
+        ctk.CTkLabel(self, text="翻译语言", font=("Microsoft YaHei", 15, "bold")).pack(pady=(15, 5))
+        lang_frame = ctk.CTkFrame(self, fg_color="transparent")
+        lang_frame.pack(fill="x", padx=30)
+
+        lang_codes = [c for c in LANGUAGES if c != "auto"]
+        lang_labels = [LANGUAGES[c]["label"] for c in lang_codes]
+        all_labels = [LANGUAGES["auto"]["label"]] + lang_labels
+
+        row = ctk.CTkFrame(lang_frame, fg_color="transparent")
+        row.pack(fill="x")
+        ctk.CTkLabel(row, text="源语言:", font=("Microsoft YaHei", 12)).pack(side="left")
+        self._source_var = ctk.CTkOptionMenu(row, values=all_labels, width=160,
+                                             font=("Microsoft YaHei", 12))
+        self._source_var.pack(side="right")
+        self._source_var.set("自动检测")
+
+        row2 = ctk.CTkFrame(lang_frame, fg_color="transparent")
+        row2.pack(fill="x", pady=(6, 0))
+        ctk.CTkLabel(row2, text="目标语言:", font=("Microsoft YaHei", 12)).pack(side="left")
+        self._target_var = ctk.CTkOptionMenu(row2, values=lang_labels, width=160,
+                                             font=("Microsoft YaHei", 12))
+        self._target_var.pack(side="right")
+        self._target_var.set("简体中文")
+
         # ── Translation engine selector ──
         ctk.CTkLabel(self, text="翻译引擎", font=("Microsoft YaHei", 15, "bold")).pack(pady=(15, 5))
         engine_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -861,7 +1062,27 @@ class BatchTranslateDialog(ctk.CTkToplevel):
             info = ENGINES[k]
             label = f"{info['label']} ({info['hint']})"
             ctk.CTkRadioButton(engine_frame, text=label, variable=self._engine_var,
-                                value=k, font=("Microsoft YaHei", 12)).pack(anchor="w", pady=2)
+                                value=k, font=("Microsoft YaHei", 12),
+                                command=self._on_engine_change).pack(anchor="w", pady=2)
+
+        # ── OpenAI profile row (visible only when OpenAI engine selected) ──
+        self._profile_row = ctk.CTkFrame(self, fg_color="transparent")
+        self._profile_row.pack(fill="x", padx=30, pady=(8, 0))
+        ctk.CTkLabel(self._profile_row, text="模型配置:",
+                     font=("Microsoft YaHei", 12)).pack(side="left")
+        profiles = get_openai_profiles()
+        active_name = get_active_openai_name()
+        self._profile_var = ctk.StringVar(value=active_name or "（无配置）")
+        self._profile_menu = ctk.CTkOptionMenu(
+            self._profile_row, variable=self._profile_var,
+            values=profiles if profiles else ["（无配置）"],
+            width=160, font=("Microsoft YaHei", 12))
+        self._profile_menu.pack(side="right")
+        self._manage_btn = ctk.CTkButton(self._profile_row, text="管理配置", width=80,
+                                         font=("Microsoft YaHei", 12),
+                                         command=self._open_profile_manager)
+        self._manage_btn.pack(side="right", padx=(0, 8))
+        self._update_profile_row_visibility()
 
         btn_frame = ctk.CTkFrame(self, fg_color="transparent")
         btn_frame.pack(fill="x", padx=30, pady=(15, 0))
@@ -872,10 +1093,44 @@ class BatchTranslateDialog(ctk.CTkToplevel):
         self.update_idletasks()
         pw, ph = parent.winfo_width(), parent.winfo_height()
         px, py = parent.winfo_x(), parent.winfo_y()
-        self.geometry(f"440x400+{px + (pw - 440)//2}+{py + (ph - 400)//2}")
+        self.geometry(f"440x600+{px + (pw - 440)//2}+{py + (ph - 600)//2}")
+
+    def _on_engine_change(self):
+        self._update_profile_row_visibility()
+
+    def _update_profile_row_visibility(self):
+        is_openai = self._engine_var.get() == "OpenAI 兼容"
+        if is_openai:
+            self._profile_row.pack(fill="x", padx=30, pady=(8, 0))
+        else:
+            self._profile_row.pack_forget()
+
+    def _open_profile_manager(self):
+        dlg = ProfileManagerDialog(self)
+        self.wait_window(dlg)
+        # Refresh profile dropdown after manager closes
+        profiles = get_openai_profiles()
+        current = get_active_openai_name()
+        if profiles:
+            self._profile_menu.configure(values=profiles)
+            self._profile_var.set(current or profiles[0])
+        else:
+            self._profile_menu.configure(values=["（无配置）"])
+            self._profile_var.set("（无配置）")
 
     def _confirm(self):
-        self.result = {"scope": self._var.get(), "engine": self._engine_var.get()}
+        engine = self._engine_var.get()
+        result = {
+            "scope": self._var.get(),
+            "engine": engine,
+            "source": lang_code(self._source_var.get()),
+            "target": lang_code(self._target_var.get()),
+        }
+        if engine == "OpenAI 兼容":
+            profiles = get_openai_profiles()
+            selected = self._profile_var.get()
+            result["openai_profile"] = selected if selected in profiles else None
+        self.result = result
         self.destroy()
 
 

@@ -7,6 +7,8 @@ OpenAI-compatible (ChatGPT, DeepSeek, 通义千问, etc.).
 from typing import Optional
 import threading
 import re
+import os
+import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 
@@ -52,8 +54,149 @@ ENGINES = {
     },
 }
 
-# Per-engine configuration (persistent per session)
+# ── Engine configuration persistence ──
+# _engine_configs maps engine name -> config dict.
+#   - 百度:  {"appid": ..., "appkey": ...}  (single config)
+#   - OpenAI 兼容: {profile_name: {"api_key":..., "base_url":..., "model":...}} (multiple profiles)
+# Persisted to config.json next to this module.
 _engine_configs: dict[str, dict] = {}
+_active_openai: Optional[str] = None   # currently selected OpenAI profile name
+
+CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+
+
+def _load_config():
+    """Load engine configs from config.json on startup. Tolerates missing/corrupt files."""
+    global _engine_configs, _active_openai
+    if not os.path.exists(CONFIG_FILE):
+        return
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return
+        configs = data.get("configs", {})
+        if isinstance(configs, dict):
+            _engine_configs = configs
+        active = data.get("active_openai")
+        if isinstance(active, str) and active in _engine_configs.get("OpenAI 兼容", {}):
+            _active_openai = active
+    except (json.JSONDecodeError, OSError):
+        pass
+
+
+def _save_config():
+    """Persist engine configs to config.json."""
+    try:
+        data = {
+            "configs": _engine_configs,
+            "active_openai": _active_openai,
+        }
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+def get_engine_config(engine: str) -> dict:
+    """Return the active config dict for an engine (OpenAI 兼容 returns active profile)."""
+    if engine == "OpenAI 兼容":
+        return get_active_openai()
+    return _engine_configs.get(engine, {})
+
+
+def set_engine_config(engine: str, config: dict):
+    """Set a config dict and persist it.
+
+    For OpenAI 兼容, config may carry a "profile" name (defaults to "default");
+    the profile becomes active. For other engines the whole dict is replaced.
+    """
+    if engine == "OpenAI 兼容":
+        profile = config.get("profile") or "default"
+        profiles = _engine_configs.setdefault("OpenAI 兼容", {})
+        profiles[profile] = {k: v for k, v in config.items() if k != "profile"}
+        _active_openai = profile
+    else:
+        _engine_configs[engine] = config
+    _save_config()
+
+
+# ── OpenAI 兼容 multi-profile helpers ──
+
+def get_openai_profiles() -> list[str]:
+    return list(_engine_configs.get("OpenAI 兼容", {}).keys())
+
+
+def get_openai_profile(name: str) -> dict:
+    """Return a specific OpenAI profile's config dict (empty if missing)."""
+    return dict(_engine_configs.get("OpenAI 兼容", {}).get(name, {}))
+
+
+def get_active_openai() -> dict:
+    profiles = _engine_configs.get("OpenAI 兼容", {})
+    if not profiles:
+        return {}
+    if _active_openai in profiles:
+        return profiles[_active_openai]
+    # Fall back to first profile if active name is stale
+    return profiles[list(profiles.keys())[0]]
+
+
+def get_active_openai_name() -> Optional[str]:
+    """Return the name of the active OpenAI profile, or None if none exist."""
+    profiles = _engine_configs.get("OpenAI 兼容", {})
+    if _active_openai in profiles:
+        return _active_openai
+    return list(profiles.keys())[0] if profiles else None
+
+
+def set_active_openai(profile: str):
+    global _active_openai
+    profiles = _engine_configs.get("OpenAI 兼容", {})
+    if profile in profiles:
+        _active_openai = profile
+        _save_config()
+
+
+def add_openai_profile(name: str, config: dict):
+    """Add or overwrite an OpenAI profile and make it active."""
+    profiles = _engine_configs.setdefault("OpenAI 兼容", {})
+    profiles[name] = dict(config)
+    global _active_openai
+    _active_openai = name
+    _save_config()
+
+
+def delete_openai_profile(name: str):
+    """Delete an OpenAI profile; if it was active, fall back to the first remaining."""
+    global _active_openai
+    profiles = _engine_configs.get("OpenAI 兼容", {})
+    if name not in profiles:
+        return
+    del profiles[name]
+    if _active_openai == name:
+        remaining = list(profiles.keys())
+        _active_openai = remaining[0] if remaining else None
+    _save_config()
+
+
+def is_engine_configured(engine: str) -> bool:
+    info = ENGINES.get(engine)
+    if not info:
+        return False
+    if not info.get("needs_config"):
+        return True
+    if engine == "OpenAI 兼容":
+        return bool(get_active_openai())
+    cfg = _engine_configs.get(engine, {})
+    for field in info.get("config_fields", []):
+        if not cfg.get(field["key"]):
+            return False
+    return True
+
+
+_load_config()
+
 # Bing translator session cache (ttranslatev3 endpoint)
 _bing_session = None        # requests.Session with translator page cookies
 _bing_key = ""              # from params_AbusePreventionHelper[0]
@@ -65,25 +208,48 @@ _bing_expires: float = 0
 _bing_lock = threading.Lock()
 
 
-def get_engine_config(engine: str) -> dict:
-    return _engine_configs.get(engine, {})
+# ── Language registry ──
+# code: 内部规范语言码(同时被 Google/deep_translator 理解)
+# label: GUI 显示名
+# engine_codes: 各引擎使用的语言码(缺省 = code)
+LANGUAGES = {
+    "auto":   {"label": "自动检测", "engine_codes": {"Bing": "auto-detect"}},
+    "zh-CN":  {"label": "简体中文", "engine_codes": {"Bing": "zh-Hans", "百度": "zh"}},
+    "zh-TW":  {"label": "繁体中文", "engine_codes": {"Bing": "zh-Hant", "百度": "cht"}},
+    "en":     {"label": "英语", "engine_codes": {"Bing": "en", "百度": "en"}},
+    "ja":     {"label": "日语", "engine_codes": {"Bing": "ja", "百度": "jp"}},
+    "ko":     {"label": "韩语", "engine_codes": {"Bing": "ko", "百度": "kor"}},
+    "fr":     {"label": "法语", "engine_codes": {"Bing": "fr", "百度": "fra"}},
+    "de":     {"label": "德语", "engine_codes": {"Bing": "de", "百度": "de"}},
+    "es":     {"label": "西班牙语", "engine_codes": {"Bing": "es", "百度": "spa"}},
+    "ru":     {"label": "俄语", "engine_codes": {"Bing": "ru", "百度": "ru"}},
+    "pt":     {"label": "葡萄牙语", "engine_codes": {"Bing": "pt", "百度": "pt"}},
+    "it":     {"label": "意大利语", "engine_codes": {"Bing": "it", "百度": "it"}},
+    "vi":     {"label": "越南语", "engine_codes": {"Bing": "vi", "百度": "vie"}},
+    "th":     {"label": "泰语", "engine_codes": {"Bing": "th", "百度": "th"}},
+}
+LANGUAGE_CODES = list(LANGUAGES.keys())
+LANGUAGE_LABELS = {info["label"] for info in LANGUAGES.values()}
 
 
-def set_engine_config(engine: str, config: dict):
-    _engine_configs[engine] = config
+def lang_label(code: str) -> str:
+    info = LANGUAGES.get(code)
+    return info["label"] if info else code
 
 
-def is_engine_configured(engine: str) -> bool:
-    info = ENGINES.get(engine)
+def lang_code(label: str) -> str:
+    for code, info in LANGUAGES.items():
+        if info["label"] == label:
+            return code
+    return label
+
+
+def engine_lang_code(code: str, engine: str) -> str:
+    """Translate a canonical language code to an engine-specific one."""
+    info = LANGUAGES.get(code)
     if not info:
-        return False
-    if not info.get("needs_config"):
-        return True
-    cfg = _engine_configs.get(engine, {})
-    for field in info.get("config_fields", []):
-        if not cfg.get(field["key"]):
-            return False
-    return True
+        return code
+    return info["engine_codes"].get(engine, code)
 
 
 # ── Backward compat aliases ──
@@ -111,7 +277,8 @@ def _get_translator(engine: str, source='en', target='zh-CN'):
             return None
         from deep_translator import BaiduTranslator
         try:
-            return BaiduTranslator(source=source, target=target,
+            return BaiduTranslator(source=engine_lang_code(source, engine),
+                                   target=engine_lang_code(target, engine),
                                    appid=cfg["appid"], appkey=cfg["appkey"])
         except Exception:
             return None
@@ -223,9 +390,8 @@ def _bing_translate(text: str, source='en', target='zh') -> Optional[str]:
     valid requests, so we refresh the session and retry once on such responses.
     """
     global _bing_session, _bing_expires, _bing_count
-    lang_map = {"zh-CN": "zh-Hans", "en": "en", "auto": "auto-detect"}
-    tgt = lang_map.get(target, target)
-    src = lang_map.get(source, source)
+    tgt = engine_lang_code(target, "Bing")
+    src = engine_lang_code(source, "Bing")
     for attempt in range(2):
         with _bing_lock:
             try:
@@ -267,7 +433,7 @@ def _bing_translate(text: str, source='en', target='zh') -> Optional[str]:
 
 def _openai_translate(text: str, source='en', target='zh-CN') -> Optional[str]:
     """Translate one text via OpenAI-compatible API using requests."""
-    cfg = _engine_configs.get("OpenAI 兼容", {})
+    cfg = get_active_openai()
     api_key = cfg.get("api_key", "")
     base_url = cfg.get("base_url", "https://api.openai.com/v1").rstrip("/")
     model = cfg.get("model", "gpt-4o-mini")
