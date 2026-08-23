@@ -20,8 +20,10 @@ from text_extractor import (
     is_technical_path,
     is_translatable_field,
     extract_customname_from_command,
+    extract_command_text_component,
 )
 from utils import ints_to_uuid, longs_to_uuid, make_uid
+from protected_names import collect_protected_names, is_protected_marker
 
 
 # Field paths that indicate content type
@@ -234,6 +236,15 @@ def _process_string_value(value, key, current_path, source_file,
 
     # Commands need special handling
     if key == 'Command':
+        command_component = extract_command_text_component(value)
+        if command_component:
+            text, _raw_component = command_component
+            if is_valid_text(text):
+                _append_command_entry(text, value, current_path, source_file,
+                                      chunk_x, chunk_z, bx, by, bz,
+                                      entity_uuid, entries)
+            return
+
         stripped = value.strip()
         # Store the FULL command string as original_component so write-back can
         # rebuild it in place (rebuild_component on a bare entitydata string
@@ -374,10 +385,11 @@ def scan_map(map_path: str, progress_callback: Optional[Callable[[str, float], N
 
     for file_idx, rel_path in enumerate(mca_files):
         full_path = os.path.join(map_path, rel_path)
-        progress_callback(
-            f"正在解析 {os.path.basename(rel_path)} ({file_idx + 1}/{total_files})",
-            0.05 + 0.85 * (file_idx / total_files)
-        )
+        if progress_callback:
+            progress_callback(
+                f"正在解析 {os.path.basename(rel_path)} ({file_idx + 1}/{total_files})",
+                0.05 + 0.85 * (file_idx / total_files)
+            )
 
         try:
             mca = McaFile(full_path)
@@ -507,6 +519,22 @@ def scan_map(map_path: str, progress_callback: Optional[Callable[[str, float], N
 
     if progress_callback:
         progress_callback("整理结果...", 0.95)
+
+    # Collect names referenced by command selectors (`@e[name=...]`) and drop
+    # any entry whose text is one of those markers. Translating a marker name
+    # breaks the map's mechanics (doors/elevators that open via name selectors).
+    protected_names = collect_protected_names(map_path)
+    if protected_names:
+        before = len(all_entries)
+        all_entries = [
+            e for e in all_entries
+            if not is_protected_marker(e.original_text, e.field_path, protected_names)
+        ]
+        if progress_callback:
+            progress_callback(
+                f"跳过 {before - len(all_entries)} 条受保护的标记名 (命令引用)",
+                0.96,
+            )
 
     elapsed = (time.time() - start_time) * 1000
 

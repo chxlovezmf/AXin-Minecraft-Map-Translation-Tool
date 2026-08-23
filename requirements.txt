@@ -2,3 +2,4 @@ customtkinter>=5.2.0
 nbtlib>=1.12.0
 Pillow>=10.0.0
 deep-translator>=1.11.0
+numpy>=1.26.0

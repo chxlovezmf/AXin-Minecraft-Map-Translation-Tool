@@ -1,7 +1,7 @@
 """Machine translation integration for Minecraft Map Translation Tool.
 
-Supports multiple engines: Google, Bing, Baidu, and
-OpenAI-compatible (ChatGPT, DeepSeek, 通义千问, etc.).
+Supports Google, Bing, Baidu, DeepL, and OpenAI-compatible engines
+(ChatGPT, DeepSeek, 通义千问, etc.).
 """
 
 from typing import Optional
@@ -40,6 +40,16 @@ ENGINES = {
             {"key": "appkey", "label": "密钥 (App Key)", "secret": True},
         ],
         "config_url": "https://fanyi-api.baidu.com/choose",
+    },
+    "DeepL": {
+        "label": "DeepL 翻译",
+        "hint": "需要 DeepL API Key，适合高质量长文本",
+        "has_batch": False,
+        "needs_config": True,
+        "config_fields": [
+            {"key": "api_key", "label": "API Key", "secret": True},
+        ],
+        "config_url": "https://www.deepl.com/pro-api",
     },
     "OpenAI 兼容": {
         "label": "大模型翻译 (OpenAI 兼容)",
@@ -111,6 +121,7 @@ def set_engine_config(engine: str, config: dict):
     For OpenAI 兼容, config may carry a "profile" name (defaults to "default");
     the profile becomes active. For other engines the whole dict is replaced.
     """
+    global _active_openai
     if engine == "OpenAI 兼容":
         profile = config.get("profile") or "default"
         profiles = _engine_configs.setdefault("OpenAI 兼容", {})
@@ -214,17 +225,17 @@ _bing_lock = threading.Lock()
 # engine_codes: 各引擎使用的语言码(缺省 = code)
 LANGUAGES = {
     "auto":   {"label": "自动检测", "engine_codes": {"Bing": "auto-detect"}},
-    "zh-CN":  {"label": "简体中文", "engine_codes": {"Bing": "zh-Hans", "百度": "zh"}},
+    "zh-CN":  {"label": "简体中文", "engine_codes": {"Bing": "zh-Hans", "百度": "zh", "DeepL": "ZH"}},
     "zh-TW":  {"label": "繁体中文", "engine_codes": {"Bing": "zh-Hant", "百度": "cht"}},
-    "en":     {"label": "英语", "engine_codes": {"Bing": "en", "百度": "en"}},
-    "ja":     {"label": "日语", "engine_codes": {"Bing": "ja", "百度": "jp"}},
-    "ko":     {"label": "韩语", "engine_codes": {"Bing": "ko", "百度": "kor"}},
-    "fr":     {"label": "法语", "engine_codes": {"Bing": "fr", "百度": "fra"}},
-    "de":     {"label": "德语", "engine_codes": {"Bing": "de", "百度": "de"}},
-    "es":     {"label": "西班牙语", "engine_codes": {"Bing": "es", "百度": "spa"}},
-    "ru":     {"label": "俄语", "engine_codes": {"Bing": "ru", "百度": "ru"}},
+    "en":     {"label": "英语", "engine_codes": {"Bing": "en", "百度": "en", "DeepL": "EN"}},
+    "ja":     {"label": "日语", "engine_codes": {"Bing": "ja", "百度": "jp", "DeepL": "JA"}},
+    "ko":     {"label": "韩语", "engine_codes": {"Bing": "ko", "百度": "kor", "DeepL": "KO"}},
+    "fr":     {"label": "法语", "engine_codes": {"Bing": "fr", "百度": "fra", "DeepL": "FR"}},
+    "de":     {"label": "德语", "engine_codes": {"Bing": "de", "百度": "de", "DeepL": "DE"}},
+    "es":     {"label": "西班牙语", "engine_codes": {"Bing": "es", "百度": "spa", "DeepL": "ES"}},
+    "ru":     {"label": "俄语", "engine_codes": {"Bing": "ru", "百度": "ru", "DeepL": "RU"}},
     "pt":     {"label": "葡萄牙语", "engine_codes": {"Bing": "pt", "百度": "pt"}},
-    "it":     {"label": "意大利语", "engine_codes": {"Bing": "it", "百度": "it"}},
+    "it":     {"label": "意大利语", "engine_codes": {"Bing": "it", "百度": "it", "DeepL": "IT"}},
     "vi":     {"label": "越南语", "engine_codes": {"Bing": "vi", "百度": "vie"}},
     "th":     {"label": "泰语", "engine_codes": {"Bing": "th", "百度": "th"}},
 }
@@ -280,6 +291,20 @@ def _get_translator(engine: str, source='en', target='zh-CN'):
             return BaiduTranslator(source=engine_lang_code(source, engine),
                                    target=engine_lang_code(target, engine),
                                    appid=cfg["appid"], appkey=cfg["appkey"])
+        except Exception:
+            return None
+
+    if engine == "DeepL":
+        cfg = _engine_configs.get("DeepL", {})
+        if not cfg.get("api_key"):
+            return None
+        from deep_translator import DeeplTranslator
+        try:
+            return DeeplTranslator(
+                api_key=cfg["api_key"],
+                source=engine_lang_code(source, engine),
+                target=engine_lang_code(target, engine),
+            )
         except Exception:
             return None
 

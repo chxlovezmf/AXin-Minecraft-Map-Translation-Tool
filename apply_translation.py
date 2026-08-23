@@ -22,7 +22,8 @@ from typing import Optional
 import nbtlib
 
 from mca_reader import McaFile
-from text_extractor import rebuild_component
+from text_extractor import rebuild_component, rebuild_command_text_component
+from protected_names import collect_protected_names, is_protected_marker
 
 
 def apply_translations(
@@ -53,6 +54,23 @@ def apply_translations(
     if not entries:
         raise ValueError("翻译文件中没有条目")
 
+    # Entity marker names referenced by command selectors (`@e[name=...]`) must
+    # not be overwritten — the map's mechanics (doors, elevators) depend on them.
+    protected_names = collect_protected_names(map_path)
+    protected_skipped = 0
+    if protected_names:
+        kept = []
+        for entry in entries:
+            if is_protected_marker(entry.get('original_text', ''), entry.get('field_path', ''), protected_names):
+                protected_skipped += 1
+            else:
+                kept.append(entry)
+        entries = kept
+        if protected_skipped and progress_callback:
+            progress_callback(f"跳过 {protected_skipped} 条受保护的标记名 (命令引用)", 0.0)
+        if not entries:
+            raise ValueError("全部条目均为受保护的标记名，无可写入内容")
+
     # Group entries by source file
     by_file: dict[str, list[dict]] = {}
     for entry in entries:
@@ -68,6 +86,7 @@ def apply_translations(
         'applied': 0,
         'failed': 0,
         'skipped': 0,
+        'protected_skipped': protected_skipped,
         'files_modified': 0,
         'files_total': len(by_file),
     }
@@ -160,6 +179,13 @@ def is_plain_book_page(field_path: str, value: str) -> bool:
     return not (s.startswith('{') or s.startswith('[') or s.startswith('"'))
 
 
+def _is_plain_string(value: str) -> bool:
+    """Whether an NBT string holds a plain string rather than a JSON text
+    component (which starts with a quote, brace, or bracket)."""
+    s = (value or '').strip()
+    return not (s.startswith('{') or s.startswith('[') or s.startswith('"'))
+
+
 def _rebuild_command(original_command: str, translation: str) -> str:
     """Rebuild a Command field with the translation, preserving command structure.
 
@@ -171,13 +197,19 @@ def _rebuild_command(original_command: str, translation: str) -> str:
     - Anything else: fall back to rebuild_component.
     """
     stripped = original_command.strip()
+    rebuilt_display_command = rebuild_command_text_component(original_command, translation)
+    if rebuilt_display_command is not None:
+        return rebuilt_display_command
     if stripped.startswith('"'):
         return rebuild_component(stripped, translation)
     m = re.search(r'(CustomName:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")', original_command)
     if m:
         escaped = translation.replace('\\', '\\\\').replace('"', '\\"')
         return original_command[:m.start(2)] + escaped + original_command[m.end(2):]
-    return rebuild_component(stripped, translation)
+    # A command we do not explicitly understand is executable map logic, not
+    # plain text. Leaving it untouched prevents a translation write from
+    # replacing a working command with JSON and breaking map mechanics.
+    return original_command
 
 
 def _find_and_replace_in_nbt(nbt_root, entry: dict) -> bool:
@@ -252,6 +284,12 @@ def _find_and_replace_in_nbt(nbt_root, entry: dict) -> bool:
     if original_component:
         if target_field == 'Command':
             new_value = _rebuild_command(original_component, translation)
+        elif target_field == 'CustomName' and _is_plain_string(old_value):
+            # Entity CustomName is often a plain string marker (e.g. "door").
+            # Wrapping it in JSON quotes makes the game render the literal
+            # quotes. Only rebuild when the NBT value is actually a JSON text
+            # component (starts with a quote/brace/bracket).
+            new_value = translation
         else:
             new_value = rebuild_component(original_component, translation)
     else:

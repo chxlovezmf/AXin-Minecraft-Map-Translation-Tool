@@ -13,6 +13,15 @@ import re
 from typing import Any
 
 
+_TELLRAW_PREFIX_RE = re.compile(r'^\s*/?tellraw\s+\S+\s+', re.IGNORECASE)
+_TITLE_PREFIX_RE = re.compile(
+    r'^\s*/?title\s+\S+\s+(?:title|subtitle|actionbar)\s+', re.IGNORECASE
+)
+_LEGACY_TEXT_RE = re.compile(
+    r'(?:^|[,{])\s*text\s*:\s*"((?:[^"\\]|\\.)*)"', re.IGNORECASE
+)
+
+
 def extract_plain_text(component_json: str) -> str:
     """Extract plain text from a Minecraft JSON text component string."""
     if not component_json or component_json == '""':
@@ -172,3 +181,63 @@ def extract_customname_from_command(command: str) -> str | None:
     if m:
         return m.group(1)
     return None
+
+
+def extract_command_text_component(command: str) -> tuple[str, str] | None:
+    """Extract the JSON text component from a display command.
+
+    Minecraft stores central-screen messages in ``title`` / ``subtitle`` /
+    ``actionbar`` commands and chat messages in ``tellraw`` commands. The
+    command prefix must remain untouched when the translated component is
+    written back.
+    """
+    prefix = _TELLRAW_PREFIX_RE.match(command) or _TITLE_PREFIX_RE.match(command)
+    if not prefix:
+        return None
+
+    component = command[prefix.end():].lstrip()
+    try:
+        data, end = json.JSONDecoder().raw_decode(component)
+    except (json.JSONDecodeError, ValueError):
+        # Minecraft 1.8 command blocks commonly use SNBT-like JSON such as
+        # {text:"Hello"}; accept that legacy form without treating the whole
+        # executable command as ordinary text.
+        match = _LEGACY_TEXT_RE.search(component)
+        if not match:
+            return None
+        try:
+            text = json.loads('"' + match.group(1) + '"')
+        except (json.JSONDecodeError, ValueError):
+            text = match.group(1)
+        return text, component
+
+    raw_component = component[:end]
+    text = _extract_recursive(data)
+    return text, raw_component
+
+
+def rebuild_command_text_component(command: str, translation: str) -> str | None:
+    """Replace the JSON component of a supported display command.
+
+    ``None`` means the command does not carry a supported display component;
+    callers must leave it unchanged rather than treating the whole command as
+    a text component.
+    """
+    prefix = _TELLRAW_PREFIX_RE.match(command) or _TITLE_PREFIX_RE.match(command)
+    if not prefix:
+        return None
+
+    leading = command[prefix.end():]
+    whitespace_len = len(leading) - len(leading.lstrip())
+    start = prefix.end() + whitespace_len
+    try:
+        _, end = json.JSONDecoder().raw_decode(command[start:])
+    except (json.JSONDecodeError, ValueError):
+        # Legacy 1.8 components are not strict JSON. Replacing the complete
+        # component with a JSON string keeps the title command executable.
+        if _LEGACY_TEXT_RE.search(command[start:]):
+            return command[:start] + json.dumps(translation, ensure_ascii=False)
+        return None
+
+    replacement = rebuild_component(command[start:start + end], translation)
+    return command[:start] + replacement + command[start + end:]
