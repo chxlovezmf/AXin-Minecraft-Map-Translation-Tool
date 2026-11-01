@@ -19,6 +19,10 @@ class TextEntry:
     original_text: str          # plain text (stripped of JSON wrapping)
     original_component: str     # original JSON text component (for write-back)
     translation: str = ""       # user's translation
+    # A grouped sign keeps one entry for several sign lines while retaining
+    # the individual NBT fields needed for safe write-back.
+    related_field_paths: list[str] = field(default_factory=list)
+    related_components: list[str] = field(default_factory=list)
 
     @property
     def is_translated(self) -> bool:
@@ -38,6 +42,7 @@ class ScanResult:
     total_chunks: int = 0
     entries: list[TextEntry] = field(default_factory=list)
     scan_time_ms: float = 0.0
+    skipped_chunks: list[str] = field(default_factory=list)
 
     @property
     def total_count(self) -> int:

@@ -62,7 +62,11 @@ def _scan_command_blocks(map_path: str) -> set[str]:
             continue
         try:
             for cx, cz in mca.get_all_chunks():
-                raw = mca.read_chunk_raw(cx, cz)
+                try:
+                    raw = mca.read_chunk_raw(cx, cz)
+                except Exception:
+                    # A damaged chunk must not prevent scanning other chunks.
+                    continue
                 if raw is None:
                     continue
                 try:

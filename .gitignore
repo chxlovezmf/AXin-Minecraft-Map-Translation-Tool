@@ -2,10 +2,11 @@
 __pycache__/
 *.pyc
 
-# IDE 临时文件
-.idea/workspace.xml
-.idea/shelf/
-.idea/httpRequests/
+# IDE 和虚拟环境
+.idea/
+.vscode/
+.venv/
+venv/
 
 # 运行时临时产物
 _debug_export.json
@@ -15,3 +16,26 @@ _temp_*
 
 # 翻译引擎配置（含 API Key 等密钥，勿提交）
 config.json
+.codex-tmp/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+
+# 地图存档、压缩备份及可能含私人内容的翻译导出
+*.mca
+*.mcr
+*.nbt
+*.dat
+*.dat_old
+level.dat*
+session.lock
+*.zip
+*.7z
+*.rar
+*.json
+*.csv
+# 只有确认不含个人数据的示例才应使用这一命名
+!*.example.json

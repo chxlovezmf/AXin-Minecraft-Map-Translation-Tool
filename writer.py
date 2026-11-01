@@ -63,42 +63,60 @@ def import_csv(path: str) -> list[dict]:
 
 def apply_translations_from_dict(entries: list[dict], result: ScanResult):
     """Apply translations from imported data to the ScanResult entries."""
-    # Build match index: primary by uid, fallback by (source_file + field_path), last by original_text
-    by_uid = {}
-    by_path = {}
-    by_text = {}
-    for e in entries:
-        uid = e.get('uid', '')
-        trans = e.get('translation', '')
-        if not uid or not trans:
-            continue
-        by_uid[uid] = trans
-        src = e.get('source_file', '')
-        path = e.get('field_path', '')
-        if src and path:
-            by_path[f"{src}:{path}"] = trans
-        text = e.get('original_text', '')
-        if text:
-            by_text[text] = trans
+    # UUIDs can identify an entity rather than an individual text field, and
+    # field paths repeat in different chunks. Only use unambiguous matches.
+    ambiguous = object()
+    indexes = [{} for _ in range(5)]
+
+    def add(index, key, item):
+        if key is None:
+            return
+        index[key] = item if key not in index else ambiguous
+
+    def position(values, count):
+        try:
+            if not isinstance(values, (list, tuple)) or len(values) != count:
+                return None
+            return tuple(int(value) for value in values)
+        except (TypeError, ValueError):
+            return None
+
+    for item in entries:
+        src, path = item.get('source_file'), item.get('field_path')
+        original = item.get('original_text', '')
+        chunk = position(item.get('chunk'), 2)
+        block = position(item.get('block_pos'), 3)
+        if block is None:
+            block = position([item.get('block_x'), item.get('block_y'), item.get('block_z')], 3)
+        add(indexes[0], (src, chunk, path, original) if src and chunk is not None and path else None, item)
+        add(indexes[1], (src, block, path, original) if src and block is not None and path else None, item)
+        add(indexes[2], (item['uid'], original) if item.get('uid') else None, item)
+        add(indexes[3], (src, path, original) if src and path else None, item)
+        add(indexes[4], original if original else None, item)
 
     matched = 0
     for entry in result.entries:
-        trans = by_uid.get(entry.uid)
-        if trans is None:
-            # Fallback: match by (source_file + field_path)
-            trans = by_path.get(f"{entry.source_file}:{entry.field_path}")
-        if trans is None:
-            # Last fallback: match by original text
-            trans = by_text.get(entry.original_text)
-        if trans is not None:
-            entry.translation = trans
-            matched += 1
-
+        original = entry.original_text
+        keys = [
+            (entry.source_file, (entry.chunk_x, entry.chunk_z), entry.field_path, original),
+            (entry.source_file, (entry.block_x, entry.block_y, entry.block_z), entry.field_path, original),
+            (entry.uid, original),
+            (entry.source_file, entry.field_path, original),
+            original,
+        ]
+        for index, key in zip(indexes, keys):
+            item = index.get(key)
+            if item is not None and item is not ambiguous:
+                trans = item.get('translation', '')
+                if trans:
+                    entry.translation = trans
+                    matched += 1
+                break
     return matched
 
 
 def _entry_to_dict(e: TextEntry) -> dict:
-    return {
+    data = {
         "uid": e.uid,
         "source_file": e.source_file,
         "chunk": [e.chunk_x, e.chunk_z],
@@ -109,6 +127,10 @@ def _entry_to_dict(e: TextEntry) -> dict:
         "original_text": e.original_text,
         "translation": e.translation,
     }
+    if e.related_field_paths:
+        data["field_paths"] = e.related_field_paths
+        data["original_components"] = e.related_components
+    return data
 
 
 def generate_replacement_guide(result: ScanResult, output_path: str) -> str:

@@ -25,33 +25,33 @@ from translator import (
     LANGUAGES, lang_label, lang_code,
     get_openai_profiles, get_openai_profile, get_active_openai, get_active_openai_name,
     set_active_openai, add_openai_profile, delete_openai_profile, CONFIG_FILE,
+    test_openai_connection, get_last_translation_error,
 )
 
 ctk.set_appearance_mode("system")
 ctk.set_default_color_theme("blue")
 
-# ── Unified palette ──
-# The palette is intentionally neutral with teal as the product accent. It
-# keeps long translation sessions calm while reserving orange/red for actions
-# that change or overwrite map data.
-APP_BG = ("#F3F5F2", "#141B1C")
-SURFACE = ("#FFFFFF", "#1D2627")
-SURFACE_ALT = ("#E9EEEB", "#202B2C")
-HEADER_BG = ("#E2ECE8", "#182324")
-BORDER = ("#D6DEDA", "#344344")
-TEXT = ("#1D2929", "#E6EFEC")
-MUTED = ("#667572", "#9BAEAA")
-PRIMARY = "#147D83"          # main action / batch translate
-PRIMARY_HOVER = "#0F666B"
-ACCENT = "#D47A45"           # scan / attention
-ACCENT_HOVER = "#B96334"
-SUCCESS = "#3C815F"          # completed / safe action
-SUCCESS_HOVER = "#2E684B"
-DANGER = "#B84C3D"           # apply / cancel
-DANGER_HOVER = "#96392F"
-ROW_EVEN = ("#F7F9F7", "#202A2B")
-ROW_ODD = ("#FFFFFF", "#1D2627")
-ROW_SEL = ("#CFE9E5", "#24585B")
+# ── Linear-inspired neutral palette ──
+# Keep the reference's layered surfaces and restrained indigo accent, while
+# retaining a comfortable light theme for a Windows desktop utility.
+APP_BG = ("#F4F5F8", "#101114")
+SURFACE = ("#FFFFFF", "#17181C")
+SURFACE_ALT = ("#F1F2F6", "#1E2025")
+HEADER_BG = ("#ECEEF8", "#18191F")
+BORDER = ("#DFE1E8", "#2B2D34")
+TEXT = ("#20212A", "#F0F1F4")
+MUTED = ("#737783", "#969AA5")
+PRIMARY = "#5E6AD2"          # primary action / focus
+PRIMARY_HOVER = "#4E59BE"
+ACCENT = "#6875E5"           # scan / attention
+ACCENT_HOVER = "#5965D2"
+SUCCESS = "#3D8B62"          # completed / safe action
+SUCCESS_HOVER = "#2F744F"
+DANGER = "#B94E54"           # apply / cancel
+DANGER_HOVER = "#9B3F45"
+ROW_EVEN = ("#F8F9FB", "#1B1C21")
+ROW_ODD = ("#FFFFFF", "#17181C")
+ROW_SEL = ("#E4E7FB", "#292D49")
 
 TYPE_NAMES = {
     'sign': '告示牌', 'entity_name': '命名牌',
@@ -62,17 +62,33 @@ TYPE_NAMES = {
 TYPE_KEYS = {v: k for k, v in TYPE_NAMES.items()}
 
 
+def _entry_preview(text: str, limit: int = 40) -> str:
+    """Keep grouped multi-line text readable in the one-line table cell."""
+    compact = (text or '').replace('\r\n', '\n').replace('\r', '\n').replace('\n', ' / ')
+    return compact[:limit] + ("..." if len(compact) > limit else "")
+
+
+def _entry_row_values(entry: TextEntry, number: int) -> tuple:
+    """Create the same table values for initial display and later edits."""
+    return (number, _entry_preview(entry.original_text),
+            TYPE_NAMES.get(entry.text_type, entry.text_type),
+            f"[{entry.block_x},{entry.block_y},{entry.block_z}]",
+            os.path.basename(entry.source_file),
+            "✓" if entry.is_translated else "○")
+
+
 
 class TranslationTool(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title("画世界 · 地图翻译工作台")
-        self.geometry("1200x750")
-        self.minsize(900, 600)
+        self.geometry("1240x780")
+        self.minsize(960, 640)
         self.configure(fg_color=APP_BG)
 
         self.scan_result: Optional[ScanResult] = None
         self._entries: list[TextEntry] = []
+        self._entry_numbers: dict[int, int] = {}
         self._filtered_entries: list[TextEntry] = []
         self._selected_entry: Optional[TextEntry] = None
         self._is_scanning = False
@@ -94,65 +110,90 @@ class TranslationTool(ctk.CTk):
     def _setup_ui(self):
         # ── Top bar ──
         self.title_frame = ctk.CTkFrame(self, fg_color=HEADER_BG,
-                                        corner_radius=8, height=74)
-        self.title_frame.pack(fill="x", padx=14, pady=(14, 8))
+                                        corner_radius=12, border_width=1,
+                                        border_color=BORDER, height=78)
+        self.title_frame.pack(fill="x", padx=16, pady=(16, 8))
         self.title_frame.pack_propagate(False)
         brand = ctk.CTkFrame(self.title_frame, fg_color="transparent")
-        brand.pack(side="left", padx=18, pady=10)
-        ctk.CTkLabel(brand, text="画世界 · 地图翻译工作台",
-                     font=("Microsoft YaHei", 20, "bold"),
+        brand.pack(side="left", padx=16, pady=10)
+        brand_mark = ctk.CTkLabel(
+            brand, text="MW", width=40, height=40,
+            font=("Segoe UI", 11, "bold"), text_color="#FFFFFF",
+            fg_color=PRIMARY, corner_radius=10)
+        brand_mark.pack(side="left", padx=(0, 12))
+        brand_copy = ctk.CTkFrame(brand, fg_color="transparent")
+        brand_copy.pack(side="left")
+        ctk.CTkLabel(brand_copy, text="画世界 · 地图翻译工作台",
+                     font=("Microsoft YaHei", 19, "bold"),
                      text_color=TEXT).pack(anchor="w")
-        ctk.CTkLabel(brand, text="扫描存档文本，校对译文，再安全回写地图",
+        ctk.CTkLabel(brand_copy, text="扫描存档文本，校对译文，再安全回写地图",
                      font=("Microsoft YaHei", 11),
                      text_color=MUTED).pack(anchor="w", pady=(2, 0))
         self.header_meta = ctk.CTkLabel(
-            self.title_frame, text="未载入地图  ·  工作区就绪",
-            font=("Microsoft YaHei", 11), text_color=MUTED)
-        self.header_meta.pack(side="right", padx=20)
+            self.title_frame, text="选择存档目录并开始扫描",
+            font=("Microsoft YaHei", 10), text_color=MUTED,
+            anchor="e")
+        self.header_meta.pack(side="right", padx=(8, 16))
+        self.header_badge = ctk.CTkLabel(
+            self.title_frame, text="● 未载入", font=("Microsoft YaHei", 10, "bold"),
+            text_color=MUTED, fg_color=SURFACE, corner_radius=8,
+            padx=10, pady=6)
+        self.header_badge.pack(side="right", padx=(12, 0))
 
         self.top_frame = ctk.CTkFrame(self, fg_color=SURFACE,
-                                      corner_radius=8, height=58)
-        self.top_frame.pack(fill="x", padx=14, pady=(0, 6))
+                                      corner_radius=12, border_width=1,
+                                      border_color=BORDER, height=60)
+        self.top_frame.pack(fill="x", padx=16, pady=(0, 8))
         self.top_frame.pack_propagate(False)
-        ctk.CTkLabel(self.top_frame, text="地图存档", font=("Microsoft YaHei", 12, "bold"),
+        ctk.CTkLabel(self.top_frame, text="地图存档", font=("Microsoft YaHei", 11, "bold"),
                      text_color=TEXT).pack(side="left", padx=(16, 8))
         self.dir_var = ctk.StringVar()
         self.dir_entry = ctk.CTkEntry(self.top_frame, textvariable=self.dir_var,
                                       placeholder_text="选择 Minecraft 存档文件夹...",
                                       border_width=1, border_color=BORDER,
-                                      fg_color=SURFACE_ALT)
+                                      fg_color=SURFACE_ALT, height=36,
+                                      corner_radius=8)
         self.dir_entry.pack(side="left", fill="x", expand=True, padx=5, pady=10)
         self.browse_btn = ctk.CTkButton(self.top_frame, text="选择文件夹",
                                         command=self._browse_directory, width=106,
+                                        height=36, corner_radius=8,
+                                        border_width=1, border_color=BORDER,
                                         fg_color=SURFACE_ALT, hover_color=BORDER,
                                         text_color=TEXT)
         self.browse_btn.pack(side="left", padx=5)
         self.scan_btn = ctk.CTkButton(self.top_frame, text="开始扫描",
-                                      command=self._start_scan, width=104,
+                                      command=self._start_scan, width=108, height=36,
+                                      corner_radius=8,
                                       fg_color=ACCENT, hover_color=ACCENT_HOVER)
         self.scan_btn.pack(side="left", padx=(5, 12))
 
         # ── Status bar ──
-        self.status_frame = ctk.CTkFrame(self, height=34, corner_radius=8,
+        self.status_frame = ctk.CTkFrame(self, height=38, corner_radius=10,
+                                         border_width=1, border_color=BORDER,
                                          fg_color=SURFACE_ALT)
-        self.status_frame.pack(fill="x", padx=14, pady=(0, 8))
+        self.status_frame.pack(fill="x", padx=16, pady=(0, 10))
         self.status_frame.pack_propagate(False)
         self.status_label = ctk.CTkLabel(self.status_frame, text="就绪",
-                                         font=("Microsoft YaHei", 11), text_color=MUTED)
-        self.status_label.pack(side="left", padx=14)
-        self.progress_bar = ctk.CTkProgressBar(self.status_frame, width=220,
-                                               height=8, progress_color=PRIMARY)
-        self.progress_bar.pack(side="right", padx=14)
+                                         font=("Microsoft YaHei", 10), text_color=MUTED,
+                                         anchor="w")
+        self.status_label.pack(side="left", fill="x", expand=True, padx=14)
+        ctk.CTkLabel(self.status_frame, text="进度", font=("Microsoft YaHei", 9),
+                     text_color=MUTED).pack(side="right", padx=(8, 0))
+        self.progress_bar = ctk.CTkProgressBar(self.status_frame, width=180,
+                                               height=8, corner_radius=5,
+                                               progress_color=PRIMARY)
+        self.progress_bar.pack(side="right", padx=(8, 14))
         self.progress_bar.set(0)
 
         # ── Main content ──
         self.content_frame = ctk.CTkFrame(self, fg_color="transparent")
-        self.content_frame.pack(fill="both", expand=True, padx=14, pady=0)
+        self.content_frame.pack(fill="both", expand=True, padx=16, pady=0)
 
         # ── Left: filters + table ──
         self.left_frame = ctk.CTkFrame(self.content_frame, fg_color=SURFACE,
-                                       corner_radius=8)
-        self.left_frame.pack(side="left", fill="both", expand=True, padx=(0, 6))
+                                       corner_radius=12, border_width=1,
+                                       border_color=BORDER)
+        self.left_frame.pack(side="left", fill="both", expand=True, padx=(0, 7))
 
         self._build_filters()
 
@@ -166,93 +207,120 @@ class TranslationTool(ctk.CTk):
 
         # Table
         self.table_frame = ctk.CTkFrame(self.left_frame, fg_color=SURFACE,
-                                        corner_radius=6)
-        self.table_frame.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+                                        corner_radius=8, border_width=1,
+                                        border_color=BORDER)
+        self.table_frame.pack(fill="both", expand=True, padx=12, pady=(0, 12))
 
         self._build_table()
 
         # ── Right: editor ──
-        self.right_frame = ctk.CTkFrame(self.content_frame, width=370,
-                                        fg_color=SURFACE, corner_radius=8)
-        self.right_frame.pack(side="right", fill="y", padx=(6, 0))
+        self.right_frame = ctk.CTkFrame(self.content_frame, width=378,
+                                        fg_color=SURFACE, corner_radius=12,
+                                        border_width=1, border_color=BORDER)
+        self.right_frame.pack(side="right", fill="y", padx=(7, 0))
         self.right_frame.pack_propagate(False)
         ctk.CTkLabel(self.right_frame, text="翻译编辑器",
-                     font=("Microsoft YaHei", 15, "bold"),
-                     text_color=TEXT).pack(anchor="w", padx=16, pady=(14, 0))
-        ctk.CTkLabel(self.right_frame, text="选中条目后，在这里校对并保存译文",
+                     font=("Microsoft YaHei", 16, "bold"),
+                     text_color=TEXT).pack(anchor="w", padx=16, pady=(16, 0))
+        ctk.CTkLabel(self.right_frame, text="检查上下文，编辑并保存译文",
                      font=("Microsoft YaHei", 10), text_color=MUTED).pack(
-                         anchor="w", padx=16, pady=(2, 8))
+                         anchor="w", padx=16, pady=(3, 10))
         self.editor_frame = ctk.CTkScrollableFrame(self.right_frame,
-                                                   fg_color="transparent")
-        self.editor_frame.pack(fill="both", expand=True, padx=10, pady=4)
-        self.editor_placeholder = ctk.CTkLabel(self.editor_frame, text="选择左侧条目\n以开始翻译",
-                                                font=("Microsoft YaHei", 12), text_color=MUTED)
+                                                   fg_color="transparent",
+                                                   scrollbar_button_color=BORDER)
+        self.editor_frame.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+        self.editor_placeholder = ctk.CTkLabel(
+            self.editor_frame, text="尚未选中条目\n\n扫描地图后，点击左侧文本即可开始校对。",
+            font=("Microsoft YaHei", 11), text_color=MUTED,
+            justify="center", wraplength=290)
         self.editor_placeholder.pack(expand=True, pady=80)
 
         # ── Bottom bar ──
-        self.bottom_frame = ctk.CTkFrame(self, height=52, fg_color=SURFACE,
-                                         corner_radius=8)
-        self.bottom_frame.pack(fill="x", padx=14, pady=(8, 14))
+        self.bottom_frame = ctk.CTkFrame(self, height=58, fg_color=SURFACE,
+                                         corner_radius=12, border_width=1,
+                                         border_color=BORDER)
+        self.bottom_frame.pack(fill="x", padx=16, pady=(10, 16))
         self.bottom_frame.pack_propagate(False)
 
         self.batch_btn = ctk.CTkButton(self.bottom_frame, text="一键翻译",
                                        command=self._on_batch_click, state="disabled",
-                                       width=112, fg_color=PRIMARY, hover_color=PRIMARY_HOVER)
-        self.batch_btn.pack(side="left", padx=(12, 5), pady=9)
+                                       width=118, height=36, corner_radius=8,
+                                       fg_color=PRIMARY, hover_color=PRIMARY_HOVER)
+        self.batch_btn.pack(side="left", padx=(12, 8), pady=10)
         self.export_json_btn = ctk.CTkButton(self.bottom_frame, text="导出 JSON",
-                                             command=self._export_json, state="disabled", width=100)
-        self.export_json_btn.pack(side="left", padx=5, pady=9)
+                                             command=self._export_json, state="disabled",
+                                             width=100, height=36, corner_radius=8,
+                                             fg_color=SURFACE_ALT, hover_color=BORDER,
+                                             border_width=1, border_color=BORDER, text_color=TEXT)
+        self.export_json_btn.pack(side="left", padx=4, pady=10)
         self.export_csv_btn = ctk.CTkButton(self.bottom_frame, text="导出 CSV",
-                                            command=self._export_csv, state="disabled", width=100)
-        self.export_csv_btn.pack(side="left", padx=5, pady=9)
+                                            command=self._export_csv, state="disabled",
+                                            width=100, height=36, corner_radius=8,
+                                            fg_color=SURFACE_ALT, hover_color=BORDER,
+                                            border_width=1, border_color=BORDER, text_color=TEXT)
+        self.export_csv_btn.pack(side="left", padx=4, pady=10)
         self.import_btn = ctk.CTkButton(self.bottom_frame, text="导入", command=self._import_translations,
-                                        state="disabled", width=78)
-        self.import_btn.pack(side="left", padx=5, pady=9)
+                                        state="disabled", width=78, height=36, corner_radius=8,
+                                        fg_color=SURFACE_ALT, hover_color=BORDER,
+                                        border_width=1, border_color=BORDER, text_color=TEXT)
+        self.import_btn.pack(side="left", padx=4, pady=10)
         self.guide_btn = ctk.CTkButton(self.bottom_frame, text="替换指南", command=self._generate_guide,
-                                       state="disabled", width=92, fg_color=SURFACE_ALT,
-                                       hover_color=BORDER, text_color=TEXT)
-        self.guide_btn.pack(side="right", padx=5, pady=9)
+                                       state="disabled", width=92, height=36, corner_radius=8,
+                                       fg_color="transparent", hover_color=SURFACE_ALT,
+                                       border_width=1, border_color=BORDER, text_color=TEXT)
+        self.guide_btn.pack(side="right", padx=5, pady=10)
         self.apply_btn = ctk.CTkButton(self.bottom_frame, text="应用到地图", command=self._start_apply,
-                                       state="disabled", width=120, fg_color=DANGER, hover_color=DANGER_HOVER)
-        self.apply_btn.pack(side="right", padx=(5, 12), pady=9)
+                                       state="disabled", width=126, height=36, corner_radius=8,
+                                       fg_color=DANGER, hover_color=DANGER_HOVER)
+        self.apply_btn.pack(side="right", padx=(5, 12), pady=10)
 
     def _build_filters(self):
-        self.filter_frame = ctk.CTkFrame(self.left_frame, height=54,
+        self.filter_frame = ctk.CTkFrame(self.left_frame, height=88,
                                          fg_color="transparent")
-        self.filter_frame.pack(fill="x", padx=10, pady=(8, 4))
+        self.filter_frame.pack(fill="x", padx=12, pady=(8, 2))
         self.filter_frame.pack_propagate(False)
 
-        ctk.CTkLabel(self.filter_frame, text="文本列表",
-                     font=("Microsoft YaHei", 14, "bold"), text_color=TEXT).pack(
-                         side="left", padx=(4, 14))
-        ctk.CTkLabel(self.filter_frame, text="搜索", font=("Microsoft YaHei", 11),
-                     text_color=MUTED).pack(side="left", padx=(0, 4))
-        self.search_entry = ctk.CTkEntry(self.filter_frame, width=170,
-                                         placeholder_text="原文或译文",
+        title_row = ctk.CTkFrame(self.filter_frame, fg_color="transparent", height=34)
+        title_row.pack(fill="x")
+        title_row.pack_propagate(False)
+        ctk.CTkLabel(title_row, text="地图文本",
+                     font=("Microsoft YaHei", 15, "bold"), text_color=TEXT).pack(
+                         side="left", padx=(2, 0))
+        self.count_label = ctk.CTkLabel(
+            title_row, text="等待扫描", font=("Microsoft YaHei", 10, "bold"),
+            text_color=MUTED, fg_color=SURFACE_ALT, corner_radius=7,
+            padx=9, pady=4)
+        self.count_label.pack(side="right", padx=2)
+
+        controls = ctk.CTkFrame(self.filter_frame, fg_color="transparent", height=38)
+        controls.pack(fill="x", pady=(5, 0))
+        controls.pack_propagate(False)
+        self.search_entry = ctk.CTkEntry(controls, width=170,
+                                         placeholder_text="搜索原文或译文",
                                          border_width=1, border_color=BORDER,
-                                         fg_color=SURFACE_ALT)
-        self.search_entry.pack(side="left", padx=3)
+                                         fg_color=SURFACE_ALT, height=34,
+                                         corner_radius=8)
+        self.search_entry.pack(side="left", fill="x", expand=True, padx=(0, 7), pady=1)
         self._search_debounce_id = None
         self.search_entry.bind("<KeyRelease>", self._on_search_key)
 
-        ctk.CTkLabel(self.filter_frame, text="类型", font=("Microsoft YaHei", 11),
-                     text_color=MUTED).pack(side="left", padx=(10, 4))
-        self.type_filter = ctk.CTkOptionMenu(self.filter_frame, width=100,
+        ctk.CTkLabel(controls, text="类型", font=("Microsoft YaHei", 10),
+                     text_color=MUTED).pack(side="left", padx=(3, 4))
+        self.type_filter = ctk.CTkOptionMenu(controls, width=108, height=34,
+                                              corner_radius=8,
                                               values=["全部"] + sorted(TYPE_NAMES.values()),
                                               command=lambda v: self._apply_filters())
-        self.type_filter.pack(side="left", padx=3)
+        self.type_filter.pack(side="left", padx=(0, 8), pady=1)
         self.type_filter.set("全部")
 
-        ctk.CTkLabel(self.filter_frame, text="状态", font=("Microsoft YaHei", 11),
-                     text_color=MUTED).pack(side="left", padx=(10, 4))
-        self.trans_filter = ctk.CTkOptionMenu(self.filter_frame, width=90,
+        ctk.CTkLabel(controls, text="状态", font=("Microsoft YaHei", 10),
+                     text_color=MUTED).pack(side="left", padx=(2, 4))
+        self.trans_filter = ctk.CTkOptionMenu(controls, width=92, height=34,
+                                               corner_radius=8,
                                                values=["全部", "已翻译", "未翻译"],
                                                command=lambda v: self._apply_filters())
-        self.trans_filter.pack(side="left", padx=3)
+        self.trans_filter.pack(side="left", padx=(0, 1), pady=1)
         self.trans_filter.set("全部")
-
-        self.count_label = ctk.CTkLabel(self.filter_frame, text="", font=("Microsoft YaHei", 11))
-        self.count_label.pack(side="right", padx=4)
 
     # ─── Directory ──────────────────────────
 
@@ -269,6 +337,8 @@ class TranslationTool(ctk.CTk):
     # ─── Scan ───────────────────────────────
 
     def _start_scan(self):
+        if self._is_batch_translating or self._is_applying or self._is_scanning:
+            return
         map_path = self.dir_var.get().strip()
         if not map_path:
             messagebox.showwarning("提示", "请先选择地图目录")
@@ -288,6 +358,8 @@ class TranslationTool(ctk.CTk):
         self._is_scanning = True
         self.scan_btn.configure(state="disabled", text="扫描中...")
         self.status_label.configure(text="正在扫描...")
+        self.header_meta.configure(text=os.path.basename(os.path.normpath(map_path)))
+        self._set_workspace_badge("扫描中", ACCENT)
         self.progress_bar.set(0)
         threading.Thread(target=self._scan_worker, args=(map_path,), daemon=True).start()
 
@@ -306,22 +378,53 @@ class TranslationTool(ctk.CTk):
     def _scan_complete(self, result):
         self.scan_result = result
         self._entries = result.entries
+        self._entry_numbers = {id(entry): i for i, entry in enumerate(self._entries, 1)}
         self._selected_entry = None
         self._is_scanning = False
         self._apply_filters()
         self._update_buttons()
         self.scan_btn.configure(state="normal", text="扫描")
-        self.status_label.configure(text=f"扫描完成！共 {len(self._entries)} 条文本 ({result.scan_time_ms/1000:.1f} 秒)")
-        self.header_meta.configure(text=f"{result.map_name}  ·  {len(self._entries)} 条可编辑文本")
+        status = f"扫描完成！共 {len(self._entries)} 条文本 ({result.scan_time_ms/1000:.1f} 秒)"
+        if result.skipped_chunks:
+            status += f"；跳过 {len(result.skipped_chunks)} 个损坏区块"
+            self._set_workspace_badge("部分区块损坏", DANGER)
+        else:
+            self._set_workspace_badge("地图已载入", SUCCESS)
+        self.status_label.configure(text=status)
+        self._refresh_header_meta()
         self.progress_bar.set(1.0)
+        if result.skipped_chunks:
+            details = "\n".join(result.skipped_chunks[:20])
+            if len(result.skipped_chunks) > 20:
+                details += f"\n……其余 {len(result.skipped_chunks) - 20} 个区块已省略"
+            messagebox.showwarning(
+                "扫描完成，但有区块损坏",
+                "其余区块已正常扫描。以下区块无法读取或解析，翻译工具已跳过：\n\n"
+                + details,
+            )
 
     def _scan_error(self, error_msg):
         self._is_scanning = False
         self.scan_btn.configure(state="normal", text="扫描")
         self.status_label.configure(text="扫描失败")
-        self.header_meta.configure(text="未载入地图  ·  扫描失败")
+        self.header_meta.configure(text="检查存档路径或地图区域文件")
+        self._set_workspace_badge("扫描失败", DANGER)
         self.progress_bar.set(0)
         messagebox.showerror("扫描失败", error_msg)
+
+    def _set_workspace_badge(self, text, color):
+        self.header_badge.configure(text=f"● {text}", text_color=color)
+
+    def _refresh_header_meta(self):
+        if not self.scan_result:
+            self.header_meta.configure(text="选择存档目录并开始扫描")
+            return
+        result = self.scan_result
+        summary = (f"{result.map_name}  ·  文本 {result.total_count} 条  ·  "
+                   f"已译 {result.translated_count} 条")
+        if result.skipped_chunks:
+            summary += f"  ·  跳过 {len(result.skipped_chunks)} 区块"
+        self.header_meta.configure(text=summary)
 
     # ─── Table (virtualized ttk.Treeview) ─────
 
@@ -352,15 +455,15 @@ class TranslationTool(ctk.CTk):
 
         self.tree = ttk.Treeview(
             self.table_frame, style="App.Treeview",
-            columns=("orig", "type", "coords", "file", "status"),
+            columns=("number", "orig", "type", "coords", "file", "status"),
             show="headings",
             selectmode="browse",
         )
-        headings = [("orig", "原文"), ("type", "类型"), ("coords", "坐标"),
+        headings = [("number", "序号"), ("orig", "原文"), ("type", "类型"), ("coords", "坐标"),
                     ("file", "文件"), ("status", "状态")]
-        widths = [420, 78, 142, 120, 54]
-        anchors = ["w", "center", "center", "center", "center"]
-        for col, text, w, a in zip(("orig", "type", "coords", "file", "status"),
+        widths = [60, 420, 78, 142, 120, 54]
+        anchors = ["center", "w", "center", "center", "center", "center"]
+        for col, text, w, a in zip(("number", "orig", "type", "coords", "file", "status"),
                                    [h[1] for h in headings], widths, anchors):
             self.tree.heading(col, text=text)
             self.tree.column(col, width=w, anchor=a, stretch=(col == "orig"))
@@ -379,14 +482,16 @@ class TranslationTool(ctk.CTk):
         """Show translation progress: 已译 X / 共 Y (and 显示 Z when filtered)."""
         total = len(self._entries)
         if not total:
-            self.count_label.configure(text="0 / 0")
+            self.count_label.configure(text="等待扫描")
+            self._refresh_header_meta()
             return
         translated = sum(1 for e in self._entries if e.is_translated)
         shown = len(self._filtered_entries)
         if shown == total:
-            self.count_label.configure(text=f"已译 {translated} / 共 {total}")
+            self.count_label.configure(text=f"已译 {translated} / {total}")
         else:
-            self.count_label.configure(text=f"已译 {translated} / 共 {total} · 显示 {shown}")
+            self.count_label.configure(text=f"已译 {translated} / {total} · 显示 {shown}")
+        self._refresh_header_meta()
 
     def _sync_tree(self):
         """Replace the tree's rows to match _filtered_entries."""
@@ -403,13 +508,8 @@ class TranslationTool(ctk.CTk):
             tag = "even" if i % 2 == 0 else "odd"
             if e.is_translated:
                 tag += " translated"
-            self.tree.insert("", "end", iid=str(i), tags=(tag,), values=(
-                e.original_text[:40] + ("..." if len(e.original_text) > 40 else ""),
-                TYPE_NAMES.get(e.text_type, e.text_type),
-                f"[{e.block_x},{e.block_y},{e.block_z}]",
-                os.path.basename(e.source_file),
-                "✓" if e.is_translated else "○",
-            ))
+            self.tree.insert("", "end", iid=str(i), tags=(tag,),
+                             values=_entry_row_values(e, self._entry_numbers[id(e)]))
 
         self._update_count_label()
 
@@ -441,13 +541,8 @@ class TranslationTool(ctk.CTk):
                 tags.append("translated")
             elif not entry.is_translated and "translated" in tags:
                 tags.remove("translated")
-            self.tree.item(iid, tags=tuple(tags), values=(
-                entry.original_text[:40] + ("..." if len(entry.original_text) > 40 else ""),
-                TYPE_NAMES.get(entry.text_type, entry.text_type),
-                f"[{entry.block_x},{entry.block_y},{entry.block_z}]",
-                os.path.basename(entry.source_file),
-                "✓" if entry.is_translated else "○",
-            ))
+            self.tree.item(iid, tags=tuple(tags),
+                           values=_entry_row_values(entry, self._entry_numbers[id(entry)]))
             self._update_count_label()
 
     # ─── Filters ────────────────────────────
@@ -487,42 +582,83 @@ class TranslationTool(ctk.CTk):
         et = {'sign': '告示牌', 'entity_name': '命名牌 / CustomName',
               'command': '命令方块', 'book': '书与笔',
               'scoreboard': '计分板', 'level_name': '世界名称'}
+        header = ctk.CTkFrame(self.editor_frame, fg_color="transparent")
+        header.pack(fill="x", padx=2, pady=(0, 9))
+        ctk.CTkLabel(
+            header, text=et.get(entry.text_type, entry.text_type),
+            font=("Microsoft YaHei", 10, "bold"), text_color=PRIMARY,
+            fg_color=SURFACE_ALT, corner_radius=7, padx=9, pady=5).pack(side="left")
+        state_text = "已翻译" if entry.is_translated else "待翻译"
+        state_color = SUCCESS if entry.is_translated else MUTED
+        ctk.CTkLabel(
+            header, text=f"● {state_text}", font=("Microsoft YaHei", 10),
+            text_color=state_color).pack(side="right", padx=4)
 
+        original_card = ctk.CTkFrame(
+            self.editor_frame, fg_color=SURFACE_ALT, corner_radius=9,
+            border_width=1, border_color=BORDER)
+        original_card.pack(fill="x", padx=2, pady=(0, 10))
+        ctk.CTkLabel(original_card, text="原文", font=("Microsoft YaHei", 10, "bold"),
+                     text_color=MUTED, anchor="w").pack(anchor="w", padx=11, pady=(9, 3))
+        ctk.CTkLabel(original_card, text=entry.original_text,
+                     font=("Microsoft YaHei", 12), text_color=TEXT, anchor="w",
+                     wraplength=310, justify="left").pack(
+                         anchor="w", fill="x", padx=11, pady=(0, 11))
+
+        meta_card = ctk.CTkFrame(
+            self.editor_frame, fg_color="transparent", corner_radius=8,
+            border_width=1, border_color=BORDER)
+        meta_card.pack(fill="x", padx=2, pady=(0, 12))
         for label, value in [
-            ("原文", entry.original_text),
-            ("类型", et.get(entry.text_type, entry.text_type)),
-            ("文件", entry.source_file),
-            ("坐标", f"[{entry.block_x}, {entry.block_y}, {entry.block_z}]"),
+            ("位置", f"{entry.block_x}, {entry.block_y}, {entry.block_z}"),
+            ("来源文件", entry.source_file),
             ("字段路径", entry.field_path),
         ]:
-            frame = ctk.CTkFrame(self.editor_frame, fg_color="transparent")
-            frame.pack(fill="x", pady=(0, 7))
-            ctk.CTkLabel(frame, text=label.upper(), font=("Microsoft YaHei", 9, "bold"),
-                         text_color=MUTED, anchor="w").pack(anchor="w", padx=5)
-            ctk.CTkLabel(frame, text=value, font=("Microsoft YaHei", 11),
-                         text_color=TEXT, anchor="w", wraplength=315,
-                         justify="left").pack(anchor="w", padx=5, pady=(2, 0))
+            row = ctk.CTkFrame(meta_card, fg_color="transparent")
+            row.pack(fill="x", padx=10, pady=(7, 0))
+            ctk.CTkLabel(row, text=label, width=58, font=("Microsoft YaHei", 9),
+                         text_color=MUTED, anchor="w").pack(side="left", anchor="n")
+            ctk.CTkLabel(row, text=value, font=("Microsoft YaHei", 9),
+                         text_color=TEXT, anchor="w", wraplength=235,
+                         justify="left").pack(side="left", fill="x", expand=True)
+        ctk.CTkFrame(meta_card, height=7, fg_color="transparent").pack(fill="x")
 
-        ctk.CTkLabel(self.editor_frame, text="译文", font=("Microsoft YaHei", 12, "bold"),
-                     text_color=TEXT, anchor="w").pack(anchor="w", padx=5, pady=(10, 3))
+        translation_header = ctk.CTkFrame(self.editor_frame, fg_color="transparent")
+        translation_header.pack(fill="x", padx=3, pady=(0, 3))
+        ctk.CTkLabel(translation_header, text="译文",
+                     font=("Microsoft YaHei", 12, "bold"),
+                     text_color=TEXT, anchor="w").pack(side="left")
+        translation_tip = (
+            "多行告示牌请保留换行，应用时按原行写回"
+            if getattr(entry, 'related_field_paths', None)
+            else "保存后可应用到地图"
+        )
+        ctk.CTkLabel(translation_header, text=translation_tip,
+                     font=("Microsoft YaHei", 9), text_color=MUTED,
+                     anchor="e").pack(side="right")
         self.trans_text = ctk.CTkTextbox(self.editor_frame, height=104,
                                          font=("Microsoft YaHei", 12),
                                          border_width=1, border_color=BORDER,
-                                         fg_color=SURFACE_ALT)
-        self.trans_text.pack(fill="x", padx=5, pady=5)
+                                         fg_color=SURFACE_ALT,
+                                         corner_radius=8, wrap="word")
+        self.trans_text.pack(fill="x", padx=2, pady=(3, 8))
         self.trans_text.insert("1.0", entry.translation)
 
         btn_frame = ctk.CTkFrame(self.editor_frame, fg_color="transparent")
-        btn_frame.pack(fill="x", padx=5, pady=(5, 12))
+        btn_frame.pack(fill="x", padx=1, pady=(3, 12))
         ctk.CTkButton(btn_frame, text="保存译文",
-                       command=self._save_translation, width=96,
+                       command=self._save_translation, width=98, height=34,
+                       corner_radius=8,
                        fg_color=PRIMARY, hover_color=PRIMARY_HOVER).pack(side="left", padx=2)
         ctk.CTkButton(btn_frame, text="复制原文",
                        command=lambda: self.clipboard_append(entry.original_text),
-                       width=92, fg_color=SURFACE_ALT, hover_color=BORDER,
+                       width=92, height=34, corner_radius=8,
+                       fg_color=SURFACE_ALT, hover_color=BORDER,
+                       border_width=1, border_color=BORDER,
                        text_color=TEXT).pack(side="left", padx=2)
         ctk.CTkButton(btn_frame, text="清空",
-                       command=self._clear_translation, width=66,
+                       command=self._clear_translation, width=66, height=34,
+                       corner_radius=8,
                        fg_color="transparent", hover_color=SURFACE_ALT,
                        border_width=1, border_color=BORDER,
                        text_color=MUTED).pack(side="left", padx=2)
@@ -534,6 +670,7 @@ class TranslationTool(ctk.CTk):
         self._selected_entry.translation = trans
         self._refresh_entry_row(self._selected_entry)
         self.status_label.configure(text=f"已保存: {self._selected_entry.original_text[:30]} → {trans}")
+        self._set_workspace_badge("译文已保存", SUCCESS)
         self._update_buttons()
 
     def _clear_translation(self):
@@ -542,6 +679,7 @@ class TranslationTool(ctk.CTk):
         self._selected_entry.translation = ""
         self.trans_text.delete("1.0", "end")
         self._refresh_entry_row(self._selected_entry)
+        self._set_workspace_badge("待翻译", MUTED)
         self._update_buttons()
 
     # ─── Batch translate ─────────────────────
@@ -556,7 +694,7 @@ class TranslationTool(ctk.CTk):
         self._start_batch_translate()
 
     def _start_batch_translate(self):
-        if self._is_batch_translating or not self.scan_result:
+        if self._is_batch_translating or self._is_scanning or self._is_applying or not self.scan_result:
             return
 
         dialog = BatchTranslateDialog(self, total=len(self._entries),
@@ -628,26 +766,38 @@ class TranslationTool(ctk.CTk):
         self._is_batch_translating = True
         self._cancel_event.clear()
         self.batch_btn.configure(state="normal", text="✕ 取消翻译", fg_color=DANGER, hover_color=DANGER_HOVER)
+        self._set_workspace_badge("翻译中", PRIMARY)
         self.status_label.configure(text=f"正在翻译 0/{len(targets)} ({self._trans_engine_label})...")
         self.progress_bar.set(0)
 
         self._trans_progress = 0
+        self._trans_display = 0
         self._trans_total = len(targets)
         self._trans_preview = ""
         self._trans_start = time.time()
+        self._trans_error = ""
+        self.scan_btn.configure(state="disabled")
+        self.apply_btn.configure(state="disabled")
+        self.import_btn.configure(state="disabled")
 
         # Start recurring UI refresh timer (~100ms interval)
         self._pull_trans_progress()
 
         texts = [e.original_text for e in targets]
-        threading.Thread(target=self._batch_worker, args=(targets, texts, source, target), daemon=True).start()
+        text_types = [e.text_type for e in targets]
+        threading.Thread(
+            target=self._batch_worker,
+            args=(targets, texts, source, target, text_types, dialog.result.get('ignore_cache', False)),
+            daemon=True,
+        ).start()
 
     def _pull_trans_progress(self):
         """Recurring progress monitor — fires every ~100ms during translation."""
         if not self._is_batch_translating:
             return
         if self._cancel_event.is_set():
-            self._on_batch_cancelled()
+            self.status_label.configure(text="正在取消，等待当前请求结束；已完成译文会保留")
+            self._after(100, self._pull_trans_progress)
             return
         # Smoothly step towards the real progress (max +3 per tick)
         if self._trans_display < self._trans_progress:
@@ -659,18 +809,22 @@ class TranslationTool(ctk.CTk):
         self.progress_bar.set(pct)
         self._after(100, self._pull_trans_progress)
 
-    def _batch_worker(self, targets, texts, source='auto', target='zh-CN'):
+    def _batch_worker(self, targets, texts, source='auto', target='zh-CN', text_types=None, ignore_cache=False):
         def pc(current, total, preview):
             self._trans_progress = current
             self._trans_preview = preview
 
-        translations = batch_translate(texts, source=source, target=target,
-                                       engine=self._trans_engine,
-                                       progress_callback=pc,
-                                       cancel_event=self._cancel_event)
-
-        self._trans_progress = self._trans_total
-        self._trans_display = self._trans_total
+        try:
+            translations = batch_translate(texts, source=source, target=target,
+                                           engine=self._trans_engine,
+                                           progress_callback=pc,
+                                           cancel_event=self._cancel_event,
+                                           text_types=text_types,
+                                           ignore_cache=ignore_cache)
+            self._trans_error = get_last_translation_error()
+        except Exception as exc:
+            translations = [None] * len(texts)
+            self._trans_error = f"翻译任务异常：{type(exc).__name__}"
         elapsed = time.time() - self._trans_start
         success = sum(1 for t in translations if t)
         fail = len(translations) - success
@@ -680,18 +834,12 @@ class TranslationTool(ctk.CTk):
                 entry.translation = trans
         self._after(0, self._batch_complete, success, fail, elapsed, cancelled)
 
-    def _on_batch_cancelled(self):
-        self._is_batch_translating = False
-        self.batch_btn.configure(state="normal", text="🤖 一键翻译",
-                                 fg_color=PRIMARY, hover_color=PRIMARY_HOVER)
-        self.progress_bar.set(0)
-        self.status_label.configure(text="翻译已取消")
-
     def _batch_complete(self, success, fail, elapsed=0.0, cancelled=False):
         self._is_batch_translating = False
         self.batch_btn.configure(state="normal", text="🤖 一键翻译",
                                  fg_color=PRIMARY, hover_color=PRIMARY_HOVER)
-        self.progress_bar.set(1.0 if not cancelled else 0)
+        self.scan_btn.configure(state="normal")
+        self.progress_bar.set(self._trans_progress / self._trans_total if self._trans_total else 0)
         self._sync_tree()  # 翻译可能改变了筛选之外的条目，整树刷新以同步状态和计数
         if self._selected_entry and self._selected_entry.translation:
             self._show_editor(self._selected_entry)
@@ -699,11 +847,15 @@ class TranslationTool(ctk.CTk):
         if cancelled:
             msg = f"翻译已取消，已完成 {success} 条。用时 {elapsed:.0f} 秒"
         elif success == 0:
-            msg = f"翻译失败！{fail} 条全部失败。请检查网络连接，或更换翻译引擎（Google / Bing 免配置可用）"
+            msg = f"未获得有效译文，待翻译 {fail} 条。"
         else:
             msg = f"批量翻译完成！成功 {success} 条" + (f"，{fail} 条失败" if fail else "")
             msg += f"。用时 {elapsed:.0f} 秒"
         self.status_label.configure(text=msg)
+        if fail and self._trans_error and not cancelled:
+            msg += f"\n\n原因：{self._trans_error}\n已有译文未清空。修正配置或网络后选择“未翻译”重试。"
+        self._set_workspace_badge("地图已载入" if success else "翻译失败",
+                                  SUCCESS if success else DANGER)
         if not cancelled:
             if success == 0:
                 messagebox.showwarning("翻译失败", msg)
@@ -741,6 +893,8 @@ class TranslationTool(ctk.CTk):
             messagebox.showerror("导出失败", str(e))
 
     def _import_translations(self):
+        if self._is_batch_translating or self._is_scanning or self._is_applying:
+            return
         if not self.scan_result:
             return
         path = filedialog.askopenfilename(title="导入翻译文件",
@@ -754,6 +908,7 @@ class TranslationTool(ctk.CTk):
             self._update_buttons()
             t = self.scan_result.translated_count
             self.status_label.configure(text=f"导入完成！匹配 {n} 条，共 {t}/{self.scan_result.total_count} 条已翻译")
+            self._set_workspace_badge("译文已导入", SUCCESS if n else MUTED)
             messagebox.showinfo("导入成功", f"匹配到 {n}/{len(entries)} 条翻译\n共 {t}/{self.scan_result.total_count} 条已翻译")
         except Exception as e:
             messagebox.showerror("导入失败", str(e))
@@ -761,6 +916,8 @@ class TranslationTool(ctk.CTk):
     # ─── Apply ───────────────────────────────
 
     def _start_apply(self):
+        if self._is_batch_translating or self._is_scanning or self._is_applying:
+            return
         if not self.scan_result or self.scan_result.translated_count == 0:
             messagebox.showwarning("提示", "没有已翻译的内容可应用")
             return
@@ -778,6 +935,7 @@ class TranslationTool(ctk.CTk):
 
         self._is_applying = True
         self.apply_btn.configure(state="disabled", text="回写中...")
+        self._set_workspace_badge("回写中", DANGER)
         threading.Thread(target=self._apply_worker,
                          args=(self.scan_result.map_path, temp_json), daemon=True).start()
 
@@ -801,6 +959,7 @@ class TranslationTool(ctk.CTk):
             msg += f"\n备份: {stats['backup_path']}"
         messagebox.showinfo("回写完成", msg)
         self.status_label.configure(text=f"回写完成: {stats['applied']} 条已应用")
+        self._set_workspace_badge("回写完成", SUCCESS)
         if os.path.exists(json_path):
             os.unlink(json_path)
 
@@ -808,6 +967,7 @@ class TranslationTool(ctk.CTk):
         self._is_applying = False
         self.apply_btn.configure(state="normal", text="应用到地图")
         self.progress_bar.set(0)
+        self._set_workspace_badge("回写失败", DANGER)
         messagebox.showerror("回写失败", error_msg)
         if os.path.exists(json_path):
             os.unlink(json_path)
@@ -841,6 +1001,10 @@ class TranslationTool(ctk.CTk):
         bs = "normal" if (has_data and not self._is_batch_translating) else "disabled"
         self.batch_btn.configure(state=bs)
         self.apply_btn.configure(state="normal" if has_translated else "disabled")
+        if self._is_batch_translating:
+            self.batch_btn.configure(state="normal" if not self._cancel_event.is_set() else "disabled")
+            self.apply_btn.configure(state="disabled")
+            self.import_btn.configure(state="disabled")
 
     # ─── Close ──────────────────────────────
 
@@ -882,7 +1046,7 @@ class EngineConfigDialog(ctk.CTkToplevel):
         url = info.get("config_url", "")
         if url:
             ctk.CTkLabel(self, text=url, font=("Microsoft YaHei", 11),
-                         text_color="gray").pack(pady=(0, 10))
+                         text_color=MUTED).pack(pady=(0, 10))
 
         frame = ctk.CTkFrame(self, fg_color="transparent")
         frame.pack(padx=30, fill="x")
@@ -943,7 +1107,7 @@ class ProfileManagerDialog(ctk.CTkToplevel):
         hint = ("配置保存在 config.json，下次启动自动加载。\n"
                 "列表中的配置可切换为当前使用，也可删除或新建。")
         ctk.CTkLabel(self, text=hint, font=("Microsoft YaHei", 11),
-                     text_color="gray", justify="left").pack(padx=30, anchor="w")
+                     text_color=MUTED, justify="left").pack(padx=30, anchor="w")
 
         dark = ctk.get_appearance_mode().lower() == "dark"
         style = ttk.Style(self)
@@ -1007,7 +1171,7 @@ class ProfileManagerDialog(ctk.CTkToplevel):
         if not profiles:
             self._empty_hint = ctk.CTkLabel(self, text="尚未保存任何配置，请点击「新建配置」添加。",
                                             font=("Microsoft YaHei", 11),
-                                            text_color="gray")
+                                            text_color=MUTED)
             self._empty_hint.pack(pady=(5, 5))
 
     def _activate(self):
@@ -1047,7 +1211,7 @@ class ProfileEditDialog(ctk.CTkToplevel):
         self.configure(fg_color=APP_BG)
         self.result = None
         self.title("新建大模型配置")
-        self.geometry("480x360")
+        self.geometry("480x430")
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
@@ -1060,7 +1224,7 @@ class ProfileEditDialog(ctk.CTkToplevel):
         url = info.get("config_url", "")
         if url:
             ctk.CTkLabel(self, text=url, font=("Microsoft YaHei", 11),
-                         text_color="gray").pack(pady=(0, 5))
+                         text_color=MUTED).pack(pady=(0, 5))
 
         frame = ctk.CTkFrame(self, fg_color="transparent")
         frame.pack(padx=30, fill="x")
@@ -1081,25 +1245,64 @@ class ProfileEditDialog(ctk.CTkToplevel):
 
         btn_frame = ctk.CTkFrame(self, fg_color="transparent")
         btn_frame.pack(pady=(15, 0))
+        self._test_btn = ctk.CTkButton(
+            btn_frame, text="测试连接", command=self._test_connection,
+            fg_color=SURFACE_ALT, hover_color=BORDER, text_color=TEXT,
+        )
+        self._test_btn.pack(side="left", padx=5)
         ctk.CTkButton(btn_frame, text="保存", command=self._confirm,
                        fg_color=PRIMARY, hover_color=PRIMARY_HOVER).pack(side="left", padx=5)
         ctk.CTkButton(btn_frame, text="取消", command=self.destroy,
                        fg_color=SURFACE_ALT, hover_color=BORDER,
                        text_color=TEXT).pack(side="left", padx=5)
 
+        self._test_status = ctk.CTkLabel(self, text="",
+                                         font=("Microsoft YaHei", 10), text_color=MUTED)
+        self._test_status.pack(pady=(8, 0))
+
         self.update_idletasks()
         pw, ph = parent.winfo_width(), parent.winfo_height()
         px, py = parent.winfo_x(), parent.winfo_y()
-        self.geometry(f"480x360+{px + (pw - 480)//2}+{py + (ph - 360)//2}")
+        self.geometry(f"480x430+{px + (pw - 480)//2}+{py + (ph - 430)//2}")
+
+    def _read_config(self, require_name=False):
+        config = {}
+        for key, entry in self._entries.items():
+            value = entry.get().strip()
+            if not value and (require_name or key != "profile_name"):
+                messagebox.showwarning("提示", "请填写 API Key、接口地址和模型名称")
+                return None
+            config[key] = value
+        return config
+
+    def _test_connection(self):
+        values = self._read_config()
+        if values is None:
+            return
+        config = {key: value for key, value in values.items() if key != "profile_name"}
+        self._test_btn.configure(state="disabled", text="测试中...")
+        self._test_status.configure(text="正在请求接口，请稍候...", text_color=MUTED)
+
+        def worker():
+            ok, message = test_openai_connection(config)
+            try:
+                self.after(0, self._finish_connection_test, ok, message)
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_connection_test(self, ok, message):
+        self._test_btn.configure(state="normal", text="测试连接")
+        self._test_status.configure(
+            text=message,
+            text_color=SUCCESS if ok else DANGER,
+        )
 
     def _confirm(self):
-        result = {}
-        for key, entry in self._entries.items():
-            val = entry.get().strip()
-            if not val:
-                messagebox.showwarning("提示", "请填写所有配置项")
-                return
-            result[key] = val
+        result = self._read_config(require_name=True)
+        if result is None:
+            return
         self.result = result
         self.destroy()
 
@@ -1110,7 +1313,7 @@ class BatchTranslateDialog(ctk.CTkToplevel):
         self.configure(fg_color=APP_BG)
         self.result = None
         self.title("批量翻译")
-        self.geometry("440x600")
+        self.geometry("440x650")
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
@@ -1187,6 +1390,11 @@ class BatchTranslateDialog(ctk.CTkToplevel):
         self._manage_btn.pack(side="right", padx=(0, 8))
         self._update_profile_row_visibility()
 
+        self._ignore_cache = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(self, text="忽略缓存，重新请求（可能产生费用）",
+                       variable=self._ignore_cache,
+                       font=("Microsoft YaHei", 12)).pack(anchor="w", padx=30, pady=(12, 0))
+
         btn_frame = ctk.CTkFrame(self, fg_color="transparent")
         btn_frame.pack(fill="x", padx=30, pady=(15, 0))
         ctk.CTkButton(btn_frame, text="开始翻译", command=self._confirm,
@@ -1196,7 +1404,7 @@ class BatchTranslateDialog(ctk.CTkToplevel):
         self.update_idletasks()
         pw, ph = parent.winfo_width(), parent.winfo_height()
         px, py = parent.winfo_x(), parent.winfo_y()
-        self.geometry(f"440x600+{px + (pw - 440)//2}+{py + (ph - 600)//2}")
+        self.geometry(f"440x650+{px + (pw - 440)//2}+{py + (ph - 650)//2}")
 
     def _on_engine_change(self):
         self._update_profile_row_visibility()
@@ -1228,6 +1436,7 @@ class BatchTranslateDialog(ctk.CTkToplevel):
             "engine": engine,
             "source": lang_code(self._source_var.get()),
             "target": lang_code(self._target_var.get()),
+            "ignore_cache": self._ignore_cache.get(),
         }
         if engine == "OpenAI 兼容":
             profiles = get_openai_profiles()

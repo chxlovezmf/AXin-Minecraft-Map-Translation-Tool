@@ -165,6 +165,64 @@ def _entry_to_nbt_path(entry: dict) -> tuple:
     return parts
 
 
+def _nbt_field_exists(nbt_root, field_path: str) -> bool:
+    """Check that a normal compound field exists before a grouped write."""
+    parts = field_path.split('.')
+    if not parts or '[' in parts[-1]:
+        return False
+    current = nbt_root
+    for part in parts[:-1]:
+        if '[' in part and ']' in part:
+            name, idx_str = part.split('[', 1)
+            try:
+                idx = int(idx_str.rstrip(']'))
+            except ValueError:
+                return False
+            if not hasattr(current, 'items') or name not in current:
+                return False
+            values = current[name]
+            if not isinstance(values, list) or idx >= len(values):
+                return False
+            current = values[idx]
+        else:
+            if not hasattr(current, 'items') or part not in current:
+                return False
+            current = current[part]
+    return hasattr(current, 'items') and parts[-1] in current
+
+
+def _split_group_translation(translation: str, field_count: int) -> list[str]:
+    """Map a grouped translation back to its original sign-line count."""
+    if field_count <= 0:
+        return []
+    normalized = (translation or '').replace('\r\n', '\n').replace('\r', '\n')
+    lines = normalized.split('\n')
+    if len(lines) > field_count:
+        # Keep all translated content instead of silently dropping overflow.
+        lines = lines[:field_count - 1] + [' '.join(lines[field_count - 1:])]
+    return lines + [''] * (field_count - len(lines))
+
+
+def _find_and_replace_group_in_nbt(nbt_root, entry: dict, field_paths: list[str]) -> bool:
+    """Write one multi-line sign translation back to its individual fields."""
+    if not all(_nbt_field_exists(nbt_root, path) for path in field_paths):
+        return False
+
+    components = entry.get('original_components', [])
+    lines = _split_group_translation(entry.get('translation', ''), len(field_paths))
+    for index, field_path in enumerate(field_paths):
+        line_entry = dict(entry)
+        line_entry.pop('field_paths', None)
+        line_entry.pop('original_components', None)
+        line_entry['field_path'] = field_path
+        line_entry['translation'] = lines[index]
+        if isinstance(components, list) and index < len(components):
+            line_entry['original_component'] = components[index]
+        if not _find_and_replace_in_nbt(nbt_root, line_entry):
+            return False
+    return True
+
+
 def is_plain_book_page(field_path: str, value: str) -> bool:
     """Check if an NBT book page field holds a plain string (not a JSON component).
 
@@ -203,8 +261,16 @@ def _rebuild_command(original_command: str, translation: str) -> str:
     if stripped.startswith('"'):
         return rebuild_component(stripped, translation)
     m = re.search(r'(CustomName:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")', original_command)
+    quote = '"'
+    if not m:
+        m = re.search(r"(CustomName:\s*')([^'\\]*(?:\\.[^'\\]*)*)(')", original_command)
+        quote = "'"
     if m:
-        escaped = translation.replace('\\', '\\\\').replace('"', '\\"')
+        escaped = translation.replace('\\', '\\\\')
+        if quote == '"':
+            escaped = escaped.replace('"', '\\"')
+        else:
+            escaped = escaped.replace("'", "\\'")
         return original_command[:m.start(2)] + escaped + original_command[m.end(2):]
     # A command we do not explicitly understand is executable map logic, not
     # plain text. Leaving it untouched prevents a translation write from
@@ -214,6 +280,10 @@ def _rebuild_command(original_command: str, translation: str) -> str:
 
 def _find_and_replace_in_nbt(nbt_root, entry: dict) -> bool:
     """Find the target field in an NBT tree and replace its text."""
+    field_paths = entry.get('field_paths')
+    if isinstance(field_paths, list) and len(field_paths) > 1:
+        return _find_and_replace_group_in_nbt(nbt_root, entry, field_paths)
+
     field_path = entry.get('field_path', '')
     translation = entry.get('translation', '')
     original_component = entry.get('original_component', '')
@@ -282,7 +352,13 @@ def _find_and_replace_in_nbt(nbt_root, entry: dict) -> bool:
     # Rebuild the text. Command fields keep their command structure; other
     # JSON text components are rebuilt wholesale.
     if original_component:
-        if target_field == 'Command':
+        if target_field == 'LevelName':
+            # level.dat stores the world name as a plain NBT string. The
+            # scanner keeps a JSON-encoded copy only for export consistency;
+            # writing that JSON wrapper would make the game show quotation
+            # marks in the world list.
+            new_value = translation
+        elif target_field == 'Command':
             new_value = _rebuild_command(original_component, translation)
         elif target_field == 'CustomName' and _is_plain_string(old_value):
             # Entity CustomName is often a plain string marker (e.g. "door").

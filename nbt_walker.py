@@ -7,6 +7,7 @@ Walks the decoded NBT tree recursively, identifies translatable text fields
 import os
 import json
 import gzip
+import re
 from io import BytesIO
 from typing import Any, Callable, Optional
 
@@ -21,6 +22,7 @@ from text_extractor import (
     is_translatable_field,
     extract_customname_from_command,
     extract_command_text_component,
+    contains_translate_key,
 )
 from utils import ints_to_uuid, longs_to_uuid, make_uid
 from protected_names import collect_protected_names, is_protected_marker
@@ -234,12 +236,15 @@ def _process_string_value(value, key, current_path, source_file,
                           detected_type, entity_id, entity_uuid, entries):
     """Process a string value: check if translatable, extract text, create entry."""
 
+    if value is None or value.strip().lower() in {'null', 'none'}:
+        return
+
     # Commands need special handling
     if key == 'Command':
         command_component = extract_command_text_component(value)
         if command_component:
-            text, _raw_component = command_component
-            if is_valid_text(text):
+            text, raw_component = command_component
+            if not contains_translate_key(raw_component) and is_valid_text(text):
                 _append_command_entry(text, value, current_path, source_file,
                                       chunk_x, chunk_z, bx, by, bz,
                                       entity_uuid, entries)
@@ -259,7 +264,7 @@ def _process_string_value(value, key, current_path, source_file,
                                       entity_uuid, entries)
             return
         extracted = extract_customname_from_command(value)
-        if extracted:
+        if extracted and not contains_translate_key(extracted):
             text = extract_plain_text(extracted)
             if is_valid_text(text):
                 _append_command_entry(text, value, current_path, source_file,
@@ -272,6 +277,10 @@ def _process_string_value(value, key, current_path, source_file,
         return
 
     # Try to extract as JSON text component
+    if is_likely_json_component(value) and contains_translate_key(value):
+        # Minecraft will localize this component itself using the active
+        # language file; translating the key would corrupt the component.
+        return
     text = extract_plain_text(value)
     if not text or not text.strip():
         # If extraction yields empty string from a JSON component, skip
@@ -317,6 +326,74 @@ def _append_command_entry(text, original_component, current_path, source_file,
         original_text=text,
         original_component=original_component,
     ))
+
+
+_SIGN_FIELD_RE = re.compile(r'^(.*)\.Text([1-4])$')
+
+
+def _sign_group_key(entry: TextEntry):
+    """Return the stable identity of one sign, or ``None`` for other text."""
+    if entry.text_type != 'sign':
+        return None
+    match = _SIGN_FIELD_RE.match(entry.field_path)
+    if not match:
+        return None
+    return (
+        entry.source_file,
+        entry.chunk_x,
+        entry.chunk_z,
+        entry.block_x,
+        entry.block_y,
+        entry.block_z,
+        match.group(1),
+    )
+
+
+def _merge_sign_entries(entries: list[TextEntry]) -> list[TextEntry]:
+    """Merge the non-empty lines of each sign into one translation entry."""
+    grouped: dict[tuple, list[tuple[int, TextEntry]]] = {}
+    for entry in entries:
+        key = _sign_group_key(entry)
+        if key is not None:
+            match = _SIGN_FIELD_RE.match(entry.field_path)
+            grouped.setdefault(key, []).append((int(match.group(2)), entry))
+
+    merged: dict[tuple, TextEntry] = {}
+    for key, items in grouped.items():
+        if len(items) < 2:
+            continue
+        items.sort(key=lambda item: item[0])
+        lines = [entry for _, entry in items]
+        first = lines[0]
+        merged[key] = TextEntry(
+            uid=first.uid,
+            source_file=first.source_file,
+            chunk_x=first.chunk_x,
+            chunk_z=first.chunk_z,
+            block_x=first.block_x,
+            block_y=first.block_y,
+            block_z=first.block_z,
+            field_path=first.field_path,
+            text_type='sign',
+            original_text='\n'.join(entry.original_text for entry in lines),
+            original_component=first.original_component,
+            related_field_paths=[entry.field_path for entry in lines],
+            related_components=[entry.original_component for entry in lines],
+        )
+
+    if not merged:
+        return entries
+
+    result: list[TextEntry] = []
+    emitted: set[tuple] = set()
+    for entry in entries:
+        key = _sign_group_key(entry)
+        if key not in merged:
+            result.append(entry)
+        elif key not in emitted:
+            result.append(merged[key])
+            emitted.add(key)
+    return result
 
 
 def is_likely_json_component(s: str) -> bool:
@@ -381,6 +458,7 @@ def scan_map(map_path: str, progress_callback: Optional[Callable[[str, float], N
         progress_callback(f"找到 {len(region_files)} 个区域文件, {len(entity_files)} 个实体文件", 0.05)
 
     all_entries = []
+    skipped_chunks = []
     total_files = len(mca_files)
 
     for file_idx, rel_path in enumerate(mca_files):
@@ -396,7 +474,13 @@ def scan_map(map_path: str, progress_callback: Optional[Callable[[str, float], N
             chunks = mca.get_all_chunks()
 
             for cx, cz in chunks:
-                nbt_bytes = mca.read_chunk_nbt(cx, cz)
+                try:
+                    nbt_bytes = mca.read_chunk_nbt(cx, cz)
+                except Exception as e:
+                    skipped_chunks.append(
+                        f"{rel_path} [{cx}, {cz}]: {e}"
+                    )
+                    continue
                 if nbt_bytes is None:
                     continue
 
@@ -446,9 +530,11 @@ def scan_map(map_path: str, progress_callback: Optional[Callable[[str, float], N
                                     0, 0, 0, entries=all_entries,
                                     path_prefix='Entities'
                                 )
-                except Exception:
-                    # Skip chunks that fail to parse
-                    pass
+                except Exception as e:
+                    # Skip chunks that fail to parse, but keep scanning the file.
+                    skipped_chunks.append(
+                        f"{rel_path} [{cx}, {cz}] 无法解析: {e}"
+                    )
 
             mca.close()
         except Exception as e:
@@ -499,17 +585,17 @@ def scan_map(map_path: str, progress_callback: Optional[Callable[[str, float], N
                 if hasattr(child, 'items') and 'data' in child:
                     data = child['data']
                     if 'Objectives' in data:
-                        for obj in data['Objectives']:
+                        for obj_index, obj in enumerate(data['Objectives']):
                             if 'DisplayName' in obj:
                                 dn = str(obj['DisplayName'])
                                 text = extract_plain_text(dn)
                                 if is_valid_text(text):
                                     all_entries.append(TextEntry(
-                                        uid=f"scoreboard:{text}",
+                                        uid=f"scoreboard:{obj_index}:{text}",
                                         source_file='data/scoreboard.dat',
                                         chunk_x=0, chunk_z=0,
                                         block_x=0, block_y=0, block_z=0,
-                                        field_path='data.Objectives.DisplayName',
+                                        field_path=f'data.Objectives[{obj_index}].DisplayName',
                                         text_type='scoreboard',
                                         original_text=text,
                                         original_component=dn,
@@ -519,6 +605,10 @@ def scan_map(map_path: str, progress_callback: Optional[Callable[[str, float], N
 
     if progress_callback:
         progress_callback("整理结果...", 0.95)
+
+    # Keep one translation unit per sign so the translator sees the complete
+    # multi-line message instead of unrelated one-line fragments.
+    all_entries = _merge_sign_entries(all_entries)
 
     # Collect names referenced by command selectors (`@e[name=...]`) and drop
     # any entry whose text is one of those markers. Translating a marker name
@@ -545,9 +635,13 @@ def scan_map(map_path: str, progress_callback: Optional[Callable[[str, float], N
         total_chunks=0,
         entries=all_entries,
         scan_time_ms=elapsed,
+        skipped_chunks=skipped_chunks,
     )
 
     if progress_callback:
-        progress_callback(f"扫描完成！找到 {len(all_entries)} 条文本 ({elapsed/1000:.1f} 秒)", 1.0)
+        summary = f"扫描完成！找到 {len(all_entries)} 条文本 ({elapsed/1000:.1f} 秒)"
+        if skipped_chunks:
+            summary += f"；跳过 {len(skipped_chunks)} 个损坏区块"
+        progress_callback(summary, 1.0)
 
     return result
