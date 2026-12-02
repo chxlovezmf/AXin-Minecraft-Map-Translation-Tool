@@ -10,17 +10,107 @@ Text components in Minecraft can be:
 
 import json
 import re
+import ast
 from typing import Any
 
 
-_TELLRAW_PREFIX_RE = re.compile(r'^\s*/?tellraw\s+\S+\s+', re.IGNORECASE)
-_TITLE_PREFIX_RE = re.compile(
-    r'^\s*/?title\s+\S+\s+(?:title|subtitle|actionbar)\s+', re.IGNORECASE
-)
-_SAY_PREFIX_RE = re.compile(r'^\s*/?say\s+', re.IGNORECASE)
-_LEGACY_TEXT_RE = re.compile(
-    r'(?:^|[,{])\s*text\s*:\s*"((?:[^"\\]|\\.)*)"', re.IGNORECASE
-)
+_DISPLAY_COMMAND_RE = re.compile(r'/?\s*(tellraw|title|say)\b', re.IGNORECASE)
+
+
+def _skip_argument(text: str, pos: int) -> int:
+    """Skip one command argument, keeping bracketed selectors (with spaces) whole."""
+    depth, quote, escaped = 0, None, False
+    while pos < len(text):
+        char = text[pos]
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == quote:
+                quote = None
+        elif char in ('"', "'"):
+            quote = char
+        elif char in '([{':
+            depth += 1
+        elif char in ')]}':
+            depth -= 1
+        elif char.isspace() and depth <= 0:
+            break
+        pos += 1
+    return pos
+
+
+def _skip_spaces(text: str, pos: int) -> int:
+    while pos < len(text) and text[pos].isspace():
+        pos += 1
+    return pos
+
+
+def _locate_display_command(command: str):
+    """Locate a display command and where its text component starts.
+
+    Returns ``(component_start, keyword)`` or ``None``. Handles a command that
+    begins with ``tellraw`` / ``title`` / ``say`` as well as one nested after
+    ``execute ... run``, which newer maps use for on-screen titles.
+    """
+    tail_start = _skip_spaces(command, 0)
+    for _ in range(20):
+        execute = re.match(r'/?execute\s+', command[tail_start:], re.IGNORECASE)
+        if not execute:
+            break
+        pos = tail_start + execute.end()
+        arguments = []
+        while pos < len(command):
+            end = _skip_argument(command, pos)
+            token = command[pos:end]
+            arguments.append((token, pos, end))
+            if token.lower() == 'run':
+                tail_start = _skip_spaces(command, end)
+                break
+            # Java 1.8: execute <entity> <x> <y> <z> [detect ...] <command>.
+            if len(arguments) == 4 and all(re.fullmatch(r'[~^]?(?:[-+]?\d+(?:\.\d+)?)?', a[0])
+                                           for a in arguments[1:]):
+                tail_start = _skip_spaces(command, end)
+                if command[tail_start:].startswith('detect '):
+                    for _ in range(6):
+                        tail_start = _skip_spaces(command, _skip_argument(command, tail_start))
+                break
+            pos = _skip_spaces(command, end)
+        else:
+            return None
+
+    match = _DISPLAY_COMMAND_RE.match(command, tail_start)
+    if not match:
+        return None
+
+    keyword = match.group(1).lower()
+    pos = _skip_spaces(command, match.end())
+    if keyword == 'say':
+        # ``say`` takes the rest of the command as plain message text.
+        return pos, keyword
+
+    pos = _skip_spaces(command, _skip_argument(command, pos))  # target selector
+    if keyword == 'title':
+        pos = _skip_spaces(command, _skip_argument(command, pos))  # title/subtitle/actionbar
+    return pos, keyword
+
+
+def parse_component(value):
+    """Accept strict JSON and the unquoted object keys used by Java 1.8."""
+    try:
+        return json.loads(value)
+    except ValueError:
+        # Never run key substitutions inside command/URL/string values.
+        tokens = re.split(r'''("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')''', value)
+        for index, token in enumerate(tokens):
+            if token.startswith("'"):
+                tokens[index] = json.dumps(ast.literal_eval(token), ensure_ascii=False)
+            elif not token.startswith('"'):
+                token = re.sub(r'([{,]\s*)([A-Za-z_][\w.-]*)(\s*:)', r'\1"\2"\3', token)
+                tokens[index] = re.sub(r'(:\s*)([A-Za-z_][\w./:+-]*)(?=\s*[,}\]])',
+                    lambda m: m[0] if m[2] in ('true', 'false', 'null') else m[1] + json.dumps(m[2]), token)
+        return json.loads(''.join(tokens))
 
 
 def extract_plain_text(component_json: str) -> str:
@@ -29,8 +119,8 @@ def extract_plain_text(component_json: str) -> str:
         return ""
 
     try:
-        data = json.loads(component_json)
-    except (json.JSONDecodeError, ValueError):
+        data = parse_component(component_json)
+    except (json.JSONDecodeError, ValueError, SyntaxError):
         # Maybe already a plain string with surrounding quotes
         s = component_json.strip()
         if s.startswith('"') and s.endswith('"'):
@@ -76,8 +166,8 @@ def contains_translate_key(component_json: str) -> bool:
     breaks the component, so callers should leave it unchanged.
     """
     try:
-        data = json.loads(component_json)
-    except (json.JSONDecodeError, ValueError, TypeError):
+        data = parse_component(component_json)
+    except (json.JSONDecodeError, ValueError, TypeError, SyntaxError):
         return False
 
     def walk(value: Any) -> bool:
@@ -95,15 +185,17 @@ def contains_translate_key(component_json: str) -> bool:
 def rebuild_component(original_json: str, translation: str) -> str:
     """
     Rebuild a JSON text component with the translation replacing text content.
-    Preserves the original JSON structure (color, formatting, etc.)
-    but replaces all text values with the translated string.
+    Preserves containers, formatting, events and command values. Ambiguous
+    independent interactive spans require separate translations.
     """
     if not original_json or original_json == '""':
         return json.dumps(translation, ensure_ascii=False)
 
     try:
-        data = json.loads(original_json)
-    except (json.JSONDecodeError, ValueError):
+        data = parse_component(original_json)
+    except (json.JSONDecodeError, ValueError, SyntaxError):
+        if original_json.lstrip().startswith(('{', '[')):
+            raise ValueError('无法安全解析文本组件，已阻止回写')
         return json.dumps(translation, ensure_ascii=False)
 
     # Plain string component: just replace directly
@@ -116,65 +208,33 @@ def rebuild_component(original_json: str, translation: str) -> str:
 
 
 def _replace_text_recursive(data: Any, text: str):
-    """Replace text content in the component, preserving structure."""
-    if isinstance(data, dict):
-        if 'text' in data:
-            data['text'] = text
-            # Remove extra/with to avoid duplicate text in-game
-            data.pop('extra', None)
-            data.pop('with', None)
-        elif 'translate' in data:
-            data['with'] = [text]
-        elif 'extra' in data:
-            # No 'text' key, content only in extra
-            data['text'] = text
-            data.pop('extra', None)
-    elif isinstance(data, list):
-        if not data:
-            data.append({'text': text})
-            return
+    """Edit visible leaves only; never discard event-bearing component nodes."""
+    slots = []
+    interactive = False
 
-        # Arrays may contain a leading plain string (often "") followed by
-        # styled objects. Replace the first non-empty visible text slot and
-        # clear later text slots; otherwise the original language is left in
-        # the component next to the new translation.
-        first_slot = None
-        replaced = False
-        for index, item in enumerate(data):
-            if isinstance(item, str):
-                if item and not replaced:
-                    data[index] = text
-                    replaced = True
-                elif item and replaced:
-                    data[index] = ''
-                elif first_slot is None:
-                    first_slot = ('string', index)
-            elif isinstance(item, dict):
-                if 'text' in item:
-                    if first_slot is None:
-                        first_slot = ('dict', item)
-                    if item.get('text') and not replaced:
-                        item['text'] = text
-                        item.pop('extra', None)
-                        item.pop('with', None)
-                        replaced = True
-                    elif item.get('text') and replaced:
-                        item['text'] = ''
-                        item.pop('extra', None)
-                        item.pop('with', None)
-                elif 'extra' in item and first_slot is None:
-                    first_slot = ('dict', item)
+    def walk(value):
+        nonlocal interactive
+        if isinstance(value, dict):
+            interactive |= any(key in value for key in ('clickEvent', 'hoverEvent', 'insertion'))
+            if isinstance(value.get('text'), str):
+                slots.append((value, 'text', value['text']))
+            for key in ('extra', 'with'):
+                if isinstance(value.get(key), list):
+                    walk(value[key])
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                if isinstance(child, str):
+                    slots.append((value, index, child))
+                else:
+                    walk(child)
 
-        if not replaced:
-            if first_slot and first_slot[0] == 'string':
-                data[first_slot[1]] = text
-            elif first_slot and first_slot[0] == 'dict':
-                item = first_slot[1]
-                item['text'] = text
-                item.pop('extra', None)
-                item.pop('with', None)
-            else:
-                data.insert(0, {'text': text})
+    walk(data)
+    meaningful = [slot for slot in slots if slot[2].strip()]
+    if interactive and len(meaningful) > 1:
+        raise ValueError('含多个独立交互文本片段，不能合并回写，请分段处理')
+    targets = meaningful or slots[:1]
+    for index, (parent, key, _original) in enumerate(targets):
+        parent[key] = text if index == 0 else ''
 
 
 def is_translatable_field(field_path: str) -> bool:
@@ -183,6 +243,9 @@ def is_translatable_field(field_path: str) -> bool:
     translatable_patterns = [
         r'\.Text[1-4]$',
         r'\.CustomName$',
+        # 1.20.5+ stores entity CustomName as an NBT text component compound;
+        # only its "text" child is prose, the styling siblings stay untouched.
+        r'\.CustomName\.text$',
         r'\.Command$',
         r'\.LevelName$',
         r'\.DisplayName$',
@@ -249,6 +312,12 @@ def extract_customname_from_command(command: str) -> str | None:
     return None
 
 
+def display_command_kind(command: str) -> str | None:
+    """Return ``title``/``tellraw``/``say`` for a display command, else None."""
+    located = _locate_display_command(command)
+    return located[1] if located else None
+
+
 def extract_command_text_component(command: str) -> tuple[str, str] | None:
     """Extract the JSON text component from a display command.
 
@@ -258,16 +327,13 @@ def extract_command_text_component(command: str) -> tuple[str, str] | None:
     components. The command prefix must remain untouched when the translated
     component is written back.
     """
-    prefix = (
-        _TELLRAW_PREFIX_RE.match(command)
-        or _TITLE_PREFIX_RE.match(command)
-        or _SAY_PREFIX_RE.match(command)
-    )
-    if not prefix:
+    located = _locate_display_command(command)
+    if not located:
         return None
+    start, keyword = located
 
-    component = command[prefix.end():].lstrip()
-    if _SAY_PREFIX_RE.match(command):
+    component = command[start:]
+    if keyword == 'say':
         # ``say`` is the legacy, plain-text dialogue path used by maps made
         # for 1.6.x and earlier. It has no JSON component to decode.
         return component, component
@@ -278,14 +344,11 @@ def extract_command_text_component(command: str) -> tuple[str, str] | None:
         # Minecraft 1.8 command blocks commonly use SNBT-like JSON such as
         # {text:"Hello"}; accept that legacy form without treating the whole
         # executable command as ordinary text.
-        match = _LEGACY_TEXT_RE.search(component)
-        if not match:
-            return None
         try:
-            text = json.loads('"' + match.group(1) + '"')
-        except (json.JSONDecodeError, ValueError):
-            text = match.group(1)
-        return text, component
+            data = parse_component(component)
+        except (ValueError, SyntaxError):
+            return None
+        return _extract_recursive(data), component
 
     raw_component = component[:end]
     text = _extract_recursive(data)
@@ -298,30 +361,25 @@ def rebuild_command_text_component(command: str, translation: str) -> str | None
     ``None`` means the command does not carry a supported display component;
     callers must leave it unchanged rather than treating the whole command as
     a text component. Legacy ``say`` commands keep their command prefix and
-    replace only the visible message.
+    replace only the visible message, and ``execute ... run`` prefixes stay
+    untouched.
     """
-    prefix = (
-        _TELLRAW_PREFIX_RE.match(command)
-        or _TITLE_PREFIX_RE.match(command)
-        or _SAY_PREFIX_RE.match(command)
-    )
-    if not prefix:
+    located = _locate_display_command(command)
+    if not located:
         return None
+    start, keyword = located
 
-    if _SAY_PREFIX_RE.match(command):
-        return command[:prefix.end()] + translation
+    if keyword == 'say':
+        return command[:start] + translation
 
-    leading = command[prefix.end():]
-    whitespace_len = len(leading) - len(leading.lstrip())
-    start = prefix.end() + whitespace_len
     try:
         _, end = json.JSONDecoder().raw_decode(command[start:])
     except (json.JSONDecodeError, ValueError):
-        # Legacy 1.8 components are not strict JSON. Replacing the complete
-        # component with a JSON string keeps the title command executable.
-        if _LEGACY_TEXT_RE.search(command[start:]):
-            return command[:start] + json.dumps(translation, ensure_ascii=False)
-        return None
+        try:
+            parse_component(command[start:])
+        except (ValueError, SyntaxError):
+            return None
+        return command[:start] + rebuild_component(command[start:], translation)
 
     replacement = rebuild_component(command[start:start + end], translation)
     return command[:start] + replacement + command[start + end:]

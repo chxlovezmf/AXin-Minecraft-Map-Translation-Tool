@@ -10,10 +10,10 @@ if errorlevel 1 (
     exit /b 1
 )
 
-python -c "import customtkinter, nbtlib, PIL, deep_translator, numpy" >nul 2>nul
+python -c "import customtkinter, nbtlib, PIL, numpy, requests" >nul 2>nul
 if errorlevel 1 (
     echo Installing project dependencies from requirements.txt...
-    python -m pip install -r "%~dp0requirements.txt"
+    python -m pip install --retries 0 --timeout 15 -r "%~dp0requirements.txt"
     if errorlevel 1 (
         echo [ERROR] Dependency installation failed. Check your network and Python environment.
         pause

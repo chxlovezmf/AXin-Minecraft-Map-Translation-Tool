@@ -23,6 +23,8 @@ from io import BytesIO
 import nbtlib
 
 from mca_reader import McaFile, find_mca_files
+from item_text import command_items, generation_command, parse_command_nbt, item_leaves
+from text_extractor import extract_customname_from_command
 
 # name= in a selector argument. The name may be quoted ("door with space")
 # or bare (door, or the rare CJK marker 餀). Stop at a comma, closing bracket,
@@ -47,12 +49,52 @@ def _extract_names_from_text(text: str) -> set[str]:
     return names
 
 
+def _fallback_item_names(line):
+    """Preserve all conservative candidates except separately proven definitions."""
+    values = {_decode_command_string(m.group(1)) for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', line)}
+    values.update(m.group(1).strip() for m in re.finditer(r'(?<!\w)Name\s*:\s*([^"\',}]+)', line))
+    return values
+
+
 def _extract_item_names_from_command(text: str) -> set[str]:
     """Collect item display names used as command NBT match conditions."""
-    return {_decode_command_string(m.group(1)) for m in _ITEM_NAME_RE.finditer(text)}
+    names = set()
+    for line in text.splitlines():
+        leaves = command_items(line)
+        parsed = parse_command_nbt(line)
+        # A fully understood spawn with only colored equipment has no item
+        # identity prose. Its quoted CustomName is a definition, not a match.
+        if (parsed is not None and generation_command(line)
+                and isinstance(parsed[0].get('CustomName'), str)
+                and not list(item_leaves(parsed[0]))):
+            candidates = _fallback_item_names(line)
+            candidates.discard(str(parsed[0]['CustomName']))
+            names.update(candidates)
+            continue
+        if parsed is not None and not generation_command(line):
+            def matched_names(node):
+                if hasattr(node, 'items'):
+                    for field, value in node.items():
+                        if field == 'CustomName' and isinstance(value, str):
+                            names.add(str(value))
+                        elif hasattr(value, 'items') or isinstance(value, list):
+                            matched_names(value)
+                elif isinstance(node, list):
+                    for value in node:
+                        matched_names(value)
+            matched_names(parsed[0])
+        if leaves and generation_command(line) and not extract_customname_from_command(line):
+            continue
+        names.update(_decode_command_string(m.group(1)) for m in _ITEM_NAME_RE.finditer(line))
+        if not leaves and ('display' in line or 'Lore' in line):
+            # Unknown syntax: conservatively protect quoted strings and bare legacy names.
+            names.update(_fallback_item_names(line))
+        for leaf in leaves:
+            names.add(leaf['value'])
+    return names
 
 
-def _scan_command_blocks(map_path: str) -> set[str]:
+def _scan_command_blocks(map_path: str, include_modern=False) -> set[str]:
     names: set[str] = set()
     for rel in find_mca_files(map_path):
         full = os.path.join(map_path, rel)
@@ -74,6 +116,15 @@ def _scan_command_blocks(map_path: str) -> set[str]:
                     nbt = nbtlib.File.from_fileobj(buf)
                 except Exception:
                     continue
+                if include_modern:
+                    level = nbt.get('Level', nbt)
+                    for container_key in ('TileEntities', 'block_entities'):
+                        for block in level.get(container_key, []):
+                            if hasattr(block, 'items') and 'Command' in block:
+                                command = str(block['Command'])
+                                names |= _extract_names_from_text(command)
+                                names |= _extract_item_names_from_command(command)
+                    continue
                 for key in nbt.keys():
                     root = nbt[key]
                     if not hasattr(root, 'items'):
@@ -92,7 +143,7 @@ def _scan_command_blocks(map_path: str) -> set[str]:
     return names
 
 
-def collect_protected_names(map_path: str) -> set[str]:
+def collect_protected_names(map_path: str, *, include_modern=False) -> set[str]:
     """Collect every entity name referenced via a `name=` selector."""
     names: set[str] = set()
 
@@ -113,7 +164,7 @@ def collect_protected_names(map_path: str) -> set[str]:
                     pass
 
     # 2. Command blocks
-    names |= _scan_command_blocks(map_path)
+    names |= _scan_command_blocks(map_path, include_modern)
 
     return names
 
@@ -126,6 +177,6 @@ def is_protected_marker(original_text: str, field_path: str, protected_names: se
       - a summon-style command's CustomName argument (`TileEntities[N].Command`)
     """
     if not (field_path.endswith('CustomName') or field_path.endswith('Command')
-            or field_path.endswith('.Name')):
+            or field_path.endswith('.Name') or '.Lore[' in field_path):
         return False
     return original_text in protected_names

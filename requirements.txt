@@ -1,6 +1,7 @@
 customtkinter>=5.2.0
 nbtlib>=1.12.0
 Pillow>=10.0.0
-deep-translator>=1.11.0
 numpy>=1.26.0,<2.5
 requests>=2.28.0
+# Optional: chinesecalendar>=1.12.1,<2 for offline holiday lookup.
+# Missing calendar data uses tariff ranges and never blocks startup.

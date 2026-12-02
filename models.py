@@ -4,6 +4,16 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 
+TRANSLATION_STATES = ("draft", "edited", "confirmed", "locked")
+
+
+def apply_translation_changes(changes):
+    for entry, translation, state, pending in changes:
+        entry.translation = translation
+        entry.translation_state = state
+        entry.unconfirmed_import = pending
+
+
 @dataclass
 class TextEntry:
     """Represents a single translatable text found in a Minecraft map."""
@@ -23,6 +33,12 @@ class TextEntry:
     # the individual NBT fields needed for safe write-back.
     related_field_paths: list[str] = field(default_factory=list)
     related_components: list[str] = field(default_factory=list)
+    # Internal scan evidence. The public JSON/CSV exchange format stays unchanged.
+    writeback_baseline: Optional[dict] = field(default=None, repr=False, compare=False)
+    unconfirmed_import: Optional[str] = field(default=None, repr=False, compare=False)
+    translation_state: str = "draft"
+    quality_issues: list[str] = field(default_factory=list)
+    failure_kind: str = ""
 
     @property
     def is_translated(self) -> bool:
@@ -43,6 +59,8 @@ class ScanResult:
     entries: list[TextEntry] = field(default_factory=list)
     scan_time_ms: float = 0.0
     skipped_chunks: list[str] = field(default_factory=list)
+
+    protected_item_texts: list[dict] = field(default_factory=list)
 
     @property
     def total_count(self) -> int:

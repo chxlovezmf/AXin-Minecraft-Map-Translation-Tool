@@ -4,7 +4,7 @@ import json
 import os
 import csv
 from datetime import datetime
-from models import ScanResult, TextEntry
+from models import ScanResult, TextEntry, TRANSLATION_STATES, apply_translation_changes
 
 
 def export_json(result: ScanResult, output_path: str) -> str:
@@ -16,6 +16,7 @@ def export_json(result: ScanResult, output_path: str) -> str:
         "total_entries": result.total_count,
         "translated_entries": result.translated_count,
         "entries": [_entry_to_dict(e) for e in result.entries],
+        "protected_item_texts": result.protected_item_texts,
     }
     with open(output_path, 'w', encoding='utf-8') as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
@@ -25,7 +26,9 @@ def export_json(result: ScanResult, output_path: str) -> str:
 def export_csv(result: ScanResult, output_path: str) -> str:
     """Export scan results to a CSV file for Excel editing."""
     fieldnames = ['uid', 'source_file', 'block_x', 'block_y', 'block_z',
-                  'text_type', 'original_text', 'translation', 'field_path']
+                  'text_type', 'original_text', 'translation', 'field_path',
+                  'chunk_x', 'chunk_z', 'translation_state', 'needs_writeback_confirmation',
+                  'quality_issues', 'failure_kind']
     with open(output_path, 'w', encoding='utf-8-sig', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
@@ -40,6 +43,12 @@ def export_csv(result: ScanResult, output_path: str) -> str:
                 'original_text': entry.original_text,
                 'translation': entry.translation,
                 'field_path': entry.field_path,
+                'chunk_x': entry.chunk_x,
+                'chunk_z': entry.chunk_z,
+                'translation_state': entry.translation_state,
+                'quality_issues': json.dumps(entry.quality_issues, ensure_ascii=False),
+                'failure_kind': entry.failure_kind,
+                'needs_writeback_confirmation': entry.unconfirmed_import == entry.translation,
             })
     return output_path
 
@@ -61,7 +70,7 @@ def import_csv(path: str) -> list[dict]:
     return entries
 
 
-def apply_translations_from_dict(entries: list[dict], result: ScanResult):
+def apply_translations_from_dict(entries: list[dict], result: ScanResult, *, save=None):
     """Apply translations from imported data to the ScanResult entries."""
     # UUIDs can identify an entity rather than an individual text field, and
     # field paths repeat in different chunks. Only use unambiguous matches.
@@ -85,6 +94,8 @@ def apply_translations_from_dict(entries: list[dict], result: ScanResult):
         src, path = item.get('source_file'), item.get('field_path')
         original = item.get('original_text', '')
         chunk = position(item.get('chunk'), 2)
+        if chunk is None:
+            chunk = position([item.get('chunk_x'), item.get('chunk_z')], 2)
         block = position(item.get('block_pos'), 3)
         if block is None:
             block = position([item.get('block_x'), item.get('block_y'), item.get('block_z')], 3)
@@ -94,8 +105,11 @@ def apply_translations_from_dict(entries: list[dict], result: ScanResult):
         add(indexes[3], (src, path, original) if src and path else None, item)
         add(indexes[4], original if original else None, item)
 
-    matched = 0
+    changes = []
+    diagnostics = []
     for entry in result.entries:
+        if entry.translation_state == "locked":
+            continue
         original = entry.original_text
         keys = [
             (entry.source_file, (entry.chunk_x, entry.chunk_z), entry.field_path, original),
@@ -104,15 +118,39 @@ def apply_translations_from_dict(entries: list[dict], result: ScanResult):
             (entry.source_file, entry.field_path, original),
             original,
         ]
-        for index, key in zip(indexes, keys):
+        for rank, (index, key) in enumerate(zip(indexes, keys)):
             item = index.get(key)
             if item is not None and item is not ambiguous:
                 trans = item.get('translation', '')
                 if trans:
-                    entry.translation = trans
-                    matched += 1
+                    flag = item.get('needs_writeback_confirmation')
+                    needs_confirmation = rank != 0 or str(flag).lower() == 'true'
+                    state = item.get('translation_state') if rank == 0 else "draft"
+                    changes.append((entry, trans, state if state in TRANSLATION_STATES else "draft",
+                                    trans if needs_confirmation else None))
+                    issues = item.get("quality_issues", [])
+                    if isinstance(issues, str):
+                        try:
+                            issues = json.loads(issues)
+                        except ValueError:
+                            issues = []
+                    if not isinstance(issues, list) or any(not isinstance(p, str) for p in issues):
+                        issues = []
+                    failure = item.get("failure_kind", "")
+                    diagnostics.append((entry, issues, failure if isinstance(failure, str) else ""))
                 break
-    return matched
+    previous = [(entry, entry.quality_issues, entry.failure_kind) for entry, *_ in diagnostics]
+    try:
+        for entry, issues, failure in diagnostics:
+            entry.quality_issues, entry.failure_kind = issues, failure
+        if save is not None:
+            save(result.map_path, changes)
+    except Exception:
+        for entry, issues, failure in previous:
+            entry.quality_issues, entry.failure_kind = issues, failure
+        raise
+    apply_translation_changes(changes)
+    return len(changes)
 
 
 def _entry_to_dict(e: TextEntry) -> dict:
@@ -126,10 +164,15 @@ def _entry_to_dict(e: TextEntry) -> dict:
         "original_component": e.original_component,
         "original_text": e.original_text,
         "translation": e.translation,
+        "translation_state": e.translation_state,
+        "quality_issues": e.quality_issues,
+        "failure_kind": e.failure_kind,
     }
     if e.related_field_paths:
         data["field_paths"] = e.related_field_paths
         data["original_components"] = e.related_components
+    if e.unconfirmed_import is not None and e.translation == e.unconfirmed_import:
+        data['needs_writeback_confirmation'] = True
     return data
 
 
@@ -169,7 +212,7 @@ tr:hover {{ background: #f5f5f5; }}
 </div>
 <ol>
   <li>找到地图存档目录（通常在 <code>.minecraft/saves/</code> 下）</li>
-  <li>使用本工具生成的 <code>translation_output.json</code> 配合 <code>apply_translation.py</code> 自动替换</li>
+  <li>在工具中导入译文后，使用「应用译文 / 任务」创建并回写工作副本。</li>
   <li>或在游戏中手动修改对应的告示牌/NPC</li>
 </ol>
 
